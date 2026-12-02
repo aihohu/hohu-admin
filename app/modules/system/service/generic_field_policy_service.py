@@ -26,6 +26,7 @@ from app.modules.system.field_policy.department_defaults import (
     DEPT,
     cap_contact,
     department_grants,
+    department_revision_rules,
     function_allows,
 )
 from app.modules.system.field_policy.management_preview import stale
@@ -766,7 +767,7 @@ class GenericFieldPolicyService:
                         "departmentContactDefaults": True,
                     }
                 elif cmd["action"] in {"publish", "archive"}:
-                    await self._publish(tx, plan, tenant, catalog, cmd, bindings)
+                    await self._publish(tx, plan, tenant, catalog, cmd, bindings, head)
                     changes.update(
                         candidate_manifest_id=None, candidate_manifest_digest=None
                     )
@@ -860,7 +861,7 @@ class GenericFieldPolicyService:
                 )
                 return result
 
-    async def _publish(self, tx, plan, tenant, catalog, cmd, bindings):
+    async def _publish(self, tx, plan, tenant, catalog, cmd, bindings, head):
         current = next(
             (
                 row
@@ -881,9 +882,13 @@ class GenericFieldPolicyService:
         if cmd["action"] == "archive":
             changes = {"binding_version": before + 1, "archived_at": datetime.now(UTC)}
         else:
+            rules = cmd["rules"]
+            if cmd["object_id"] == DEPT and head["department_contact_defaults"]:
+                # The receipt identifies the submitted command. The revision stores the complete policy.
+                rules = department_revision_rules(current, rules)
             load_rules(
                 catalog,
-                cmd["rules"],
+                rules,
                 tenant_id=tenant.tenant_id,
                 role_id=cmd["role_id"],
                 object_id=cmd["object_id"],
@@ -895,8 +900,8 @@ class GenericFieldPolicyService:
                     "object_id": cmd["object_id"],
                     "revision_no": before + 1,
                     "catalog_digest": catalog.digest,
-                    "rules": cmd["rules"],
-                    "rules_digest": digest(cmd["rules"]),
+                    "rules": rules,
+                    "rules_digest": digest(rules),
                     "actor_user_id": tenant.actor_user_id,
                 },
             )

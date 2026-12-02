@@ -62,10 +62,12 @@ def test_department_defaults_only_grant_uses_registered_for_department_managemen
     assert {(g.ref, g.access) for g in grants} <= allowed
 
 
-async def setup_department(tid, parameters, parameter_http, monkeypatch):
+async def setup_department(tid, parameters, parameter_http, monkeypatch, *, missing=()):
     client, plain = parameter_http
     catalog = production_catalog()
-    await activate_relations(parameters, monkeypatch, tenant_id=tid, catalog=catalog)
+    await activate_relations(
+        parameters, monkeypatch, tenant_id=tid, catalog=catalog, missing=missing
+    )
     role = 7310 + tid
     admin, activate, mutation, _, _, _ = await role_editor(
         client, plain, tid, role, catalog, monkeypatch
@@ -129,6 +131,93 @@ async def setup_department(tid, parameters, parameter_http, monkeypatch):
     )
     client.headers.update({"Authorization": f"Bearer {token}"})
     return client, admin, activate, mutation, str(role)
+
+
+async def test_legacy_department_contact_editor(
+    tenant_id, parameters, parameter_http, monkeypatch, subtests
+):
+    client, admin, activate, mutation, _ = await setup_department(
+        tenant_id,
+        parameters,
+        parameter_http,
+        monkeypatch,
+        missing={("system.dept", "dept_name", "update")},
+    )
+    path = f"/roles/{201 + tenant_id}/objects/system.dept"
+    original = await admin(path)
+    assert original["departmentContactDefaults"] and not original.get(
+        "departmentDefaults"
+    )
+    contacts = [r for r in original["rules"] if r["fieldId"] in {"email", "phone"}]
+    protected = [r for r in original["rules"] if r["fieldId"] not in {"email", "phone"}]
+    assert protected and contacts
+    draft = {
+        "catalogDigest": original["catalogDigest"],
+        "expectedVersion": original["headVersion"],
+        "expectedBindingVersion": original["bindingVersion"],
+        "rules": contacts,
+    }
+    full = await admin(path + "/preview", draft | {"rules": original["rules"]})
+    assert full["changeCount"] == 0
+    for echo in ([], protected[:1]):
+        with subtests.test(echoed=len(echo)):
+            preview = await admin(path + "/preview", draft | {"rules": contacts + echo})
+            assert preview["changeCount"] == 0
+
+    jwt = create_access_token(
+        subject=str(2001 + tenant_id),
+        tenant_id=tenant_id,
+        user_version=1,
+        tenant_version=1,
+    )
+    changed = next(
+        r
+        for r in protected
+        if r["fieldId"] == "dept_name" and r["access"]["operation"] == "read"
+    ) | {"effect": "deny"}
+    added = changed | {
+        "access": {"operation": "update", "purpose": "management.update", "use": ""},
+        "effect": "allow",
+    }
+    for rule in (changed, added):
+        for suffix in ("/preview", "/revisions"):
+            with subtests.test(access=rule["access"], endpoint=suffix):
+                body = draft | {"rules": contacts + [rule]}
+                if suffix == "/revisions":
+                    body.update(mutation(), previewDigest=full["previewDigest"])
+                response = await client.post(
+                    "/system/field-policy" + path + suffix,
+                    json=body,
+                    headers={"Authorization": f"Bearer {jwt}"},
+                )
+                assert (response.status_code, response.json().get("errorCode")) == (
+                    422,
+                    "FIELD_POLICY_INVALID",
+                )
+    assert await admin(path) == original
+
+    removed = next(
+        r
+        for r in contacts
+        if r["fieldId"] == "phone" and r["access"]["operation"] == "read"
+    )
+    kept = [r for r in contacts if r != removed]
+    draft["rules"] = kept
+    preview = await admin(path + "/preview", draft)
+    with subtests.test(stage="preview contact removal"):
+        assert preview["changeCount"] == 1
+        assert (
+            preview["diff"][0]["before"] == removed
+            and preview["diff"][0]["after"] is None
+        )
+    request = draft | mutation() | {"previewDigest": preview["previewDigest"]}
+    receipt = await admin(path + "/revisions", request)
+    expected = [r for r in original["rules"] if r != removed]
+    with subtests.test(stage="saved revision"):
+        assert (await admin(path))["rules"] == expected
+    await activate()
+    assert (await admin(path))["rules"] == expected
+    assert await admin(path + "/revisions", request) == receipt
 
 
 async def test_department_default_hide(

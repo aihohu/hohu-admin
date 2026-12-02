@@ -172,6 +172,11 @@ def _scope(catalog, tenant_id, role_id, object_id):
     require(catalog.objects[object_id].domain_kind == "tenant")
 
 
+def rule_key(rule):
+    access = rule["access"]
+    return rule["field_id"], access["purpose"], access["operation"], access["use"]
+
+
 def rules_document(catalog, grants, *, tenant_id, role_id, object_id):
     _scope(catalog, tenant_id, role_id, object_id)
     compile_rules(catalog, grants)
@@ -192,14 +197,7 @@ def rules_document(catalog, grants, *, tenant_id, role_id, object_id):
         }
         for g in grants
     ]
-    result.sort(
-        key=lambda r: (
-            r["field_id"],
-            r["access"]["purpose"],
-            r["access"]["operation"],
-            r["access"]["use"],
-        )
-    )
+    result.sort(key=rule_key)
     canonical(result, catalog.objects[object_id].max_rule_bytes)
     return result
 

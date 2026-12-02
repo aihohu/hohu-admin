@@ -11,6 +11,7 @@ from app.core.field_policy.documents import (
     catalog_parts,
     digest,
     load_rules,
+    rule_key,
     rules_document,
 )
 from app.db.base import role_menus
@@ -20,6 +21,7 @@ from app.modules.system.field_policy.department_defaults import (
     DEPT,
     cap_contact,
     department_grants,
+    department_revision_rules,
 )
 from app.modules.system.field_policy.management_preview import (
     issue_preview,
@@ -168,15 +170,7 @@ def canonical_draft(
     catalog, tenant, role_id, object_id, payload, *, contact_defaults=False
 ):
     # Editing order is not persistence order. Duplicate keys still fail load_rules.
-    ordered = sorted(
-        payload["rules"],
-        key=lambda rule: (
-            rule["field_id"],
-            rule["access"]["purpose"],
-            rule["access"]["operation"],
-            rule["access"]["use"],
-        ),
-    )
+    ordered = sorted(payload["rules"], key=rule_key)
     grants = load_rules(
         catalog,
         ordered,
@@ -745,6 +739,12 @@ async def prepare_management(
         raise BusinessException(
             409, "候选版本已变化，请重载", error_code="FIELD_POLICY_VERSION_CONFLICT"
         )
+    if (
+        operation in {"preview", "publish"}
+        and object_id == DEPT
+        and head["department_contact_defaults"]
+    ):
+        payload["rules"] = department_revision_rules(binding, payload["rules"])
     context = {
         "tenant": tenant.tenant_id,
         "actor": tenant.actor_user_id,
