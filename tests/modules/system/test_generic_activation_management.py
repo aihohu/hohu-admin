@@ -17,15 +17,15 @@ from app.modules.system.models.field_policy import (
 from app.modules.system.models.menu import Menu
 from app.modules.system.models.user_field_policy import UserFieldPolicyState
 from tests.core.test_generic_activation_configuration import qualification_document
-from tests.modules.system.test_generic_policy_management import (  # noqa: F401
+from tests.modules.system.test_generic_policy_management import permissions
+from tests.modules.system.test_generic_policy_owner import (  # noqa: F401
     admin_sessions,
     generic_sessions,
-    permissions,
     plan_sessions,
     policies,
     policy_sessions,
 )
-from tests.modules.system.test_generic_policy_management import managed as managed
+from tests.modules.system.test_generic_policy_owner import managed as managed
 from tests.modules.system.test_generic_policy_persistence import run
 from tests.modules.system.test_planned_user_field_policy import TENANT
 
