@@ -28,10 +28,15 @@ from app.modules.ai.service.model_authorization_service import (
     model_authorization_service,
 )
 from app.modules.system.field_policy.ordinary_catalog import production_catalog
+from app.modules.system.models.field_policy import (
+    FieldPolicyBinding,
+    FieldPolicyRevision,
+)
 from app.modules.system.models.menu import Menu
 from app.modules.system.models.role import Role
 from app.modules.system.models.tenant import Tenant
 from app.modules.system.models.user import User
+from app.modules.system.schemas.field_management import RuleInput
 from tests.modules.system.test_relation_field_writes import activate_relations
 from tests.modules.system.test_role_user_list_slice import (
     http_system as http_system,
@@ -328,6 +333,188 @@ async def test_upgraded_tenant_keeps_previous_role_defaults(
         agents.status_code == 403
         and agents.json()["errorCode"] == "FIELD_POLICY_DENIED"
     )
+
+
+async def test_retired_objects_reject_new_role_rules(
+    tenant_id, parameter_http, parameters, monkeypatch, subtests
+):
+    client, plain = parameter_http
+    catalog = production_catalog()
+    await activate_relations(
+        parameters, monkeypatch, tenant_id=tenant_id, catalog=catalog
+    )
+    role = next_id()
+    async with plain.begin() as db:
+        db.add(
+            Role(
+                tenant_id=tenant_id,
+                role_id=role,
+                role_name="Chat",
+                role_code="CHAT",
+                status="1",
+            )
+        )
+    admin, _, mutation, base, _, headers = await role_editor(
+        client, plain, tenant_id, role, catalog, monkeypatch
+    )
+    editable = await admin("/catalog?limit=100")
+    assert editable["complete"] and editable["nextCursor"] is None
+    assert {obj["objectId"] for obj in editable["objects"]} == {
+        "system.user",
+        "system.data_scope_demo",
+        "system.dept",
+    }
+    retired = (
+        "ai.message",
+        "ai.conversation",
+        "ai.agent",
+        "ai.operation_log",
+        "ai.routing_log",
+        "ai.routing_feedback",
+        "system.role",
+        "system.menu",
+        "system.dict_type",
+        "system.dict_data",
+        "system.config",
+        "system.setting",
+        "system.file",
+        "system.operation_log",
+        "system.login_log",
+        "job.definition",
+        "job.log",
+        "transfer.import",
+        "transfer.export",
+        "transfer.audit",
+    )
+    # Reuse one valid historical rule per object. Invalid syntax would exercise
+    # input validation instead of the role editor's object boundary.
+    async with plain() as db:
+        historical = dict(
+            (
+                await db.execute(
+                    select(
+                        FieldPolicyRevision.object_id, FieldPolicyRevision.rules
+                    ).where(
+                        FieldPolicyRevision.tenant_id == tenant_id,
+                        FieldPolicyRevision.role_id == 201 + tenant_id,
+                        FieldPolicyRevision.object_id.in_(retired),
+                    )
+                )
+            ).all()
+        )
+    assert set(historical) == set(retired)
+    for object_id in retired:
+        with subtests.test(object_id=object_id):
+            await assert_new_role_rule_refused(
+                client,
+                plain,
+                admin,
+                mutation,
+                base,
+                headers,
+                tenant_id,
+                role,
+                object_id,
+                historical[object_id][0],
+            )
+
+
+async def assert_new_role_rule_refused(
+    client, plain, admin, mutation, base, headers, tenant_id, role, object_id, rule
+):
+    state = await admin("/manifests/current")
+    path = f"{base}/roles/{role}/objects/{object_id}"
+    draft = {
+        "expectedVersion": state["headVersion"],
+        "expectedBindingVersion": "0",
+        "catalogDigest": state["catalogDigest"],
+        "rules": [
+            RuleInput.model_validate(rule, by_name=True).model_dump(by_alias=True)
+        ],
+    }
+    preview = await client.post(path + "/preview", headers=headers, json=draft)
+    # Also exercise the write endpoint directly, even when preview is refused.
+    token = (preview.json().get("data") or {}).get("previewDigest", "obsolete-preview")
+    request = mutation()
+    saved = await client.post(
+        path + "/revisions",
+        headers=headers,
+        json=draft | request | {"previewDigest": token},
+    )
+    actual = [(r.status_code, r.json().get("errorCode")) for r in (preview, saved)]
+    assert actual == [(422, "FIELD_POLICY_INVALID")] * 2
+    assert await admin("/manifests/current") == state
+    assert await admin("/requests/" + request["requestId"]) is None
+    async with plain() as db:
+        assert await db.get(FieldPolicyBinding, (tenant_id, role, object_id)) is None
+        assert (
+            await db.scalar(
+                select(FieldPolicyRevision.revision_id).where(
+                    FieldPolicyRevision.tenant_id == tenant_id,
+                    FieldPolicyRevision.role_id == role,
+                    FieldPolicyRevision.object_id == object_id,
+                )
+            )
+            is None
+        )
+
+
+async def test_existing_conversation_binding_survives_default_switch(
+    tenant_id, parameter_http, parameters, monkeypatch
+):
+    client, plain = parameter_http
+    async with plain.begin() as db:
+        await db.execute(
+            update(Tenant)
+            .where(Tenant.tenant_id == tenant_id)
+            .values(function_field_defaults=False, department_contact_defaults=False)
+        )
+    catalog = production_catalog()
+    await activate_relations(
+        parameters,
+        monkeypatch,
+        tenant_id=tenant_id,
+        catalog=catalog,
+        missing={("ai.conversation", "title", "update")},
+    )
+    admin, _, mutation, _, _, _ = await role_editor(
+        client, plain, tenant_id, 201 + tenant_id, catalog, monkeypatch
+    )
+    actor, model = await seed_chat(plain, tenant_id)
+    use_reader(client, actor, tenant_id, model, monkeypatch)
+
+    async def check_existing_rule():
+        created = await client.post(
+            "/ai/conversation", json={"title": "Original", "modelName": str(model)}
+        )
+        assert created.status_code == 200, created.text
+        path = "/ai/conversation/" + created.json()["data"]["conversationId"]
+        denied = await client.put(path, json={"title": "Changed"})
+        assert (denied.status_code, denied.json().get("errorCode")) == (
+            403,
+            "FIELD_POLICY_DENIED",
+        )
+        detail = await client.get(path)
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["data"]["conversation"]["title"] == "Original"
+
+    await check_existing_rule()
+    review = await admin("/defaults/preview")
+    assert review["nextCursor"] is None
+    await admin(
+        "/defaults/confirm",
+        mutation()
+        | {
+            "confirmed": True,
+            "expectedVersion": review["headVersion"],
+            "expectedEpoch": review["epoch"],
+            "stamp": review["stamp"],
+            "review": review["review"],
+        },
+    )
+    async with plain() as db:
+        assert (await db.get(Tenant, tenant_id)).function_field_defaults
+    await check_existing_rule()
 
 
 @pytest.mark.usefixtures("chat_redis")

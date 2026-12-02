@@ -45,6 +45,8 @@ from app.modules.system.service.generic_field_policy_service import (
     generic_field_policy_service as policies,
 )
 
+ROLE_CONFIGURABLE_OBJECTS = frozenset({"system.user", "system.data_scope_demo", DEPT})
+
 
 def forbidden():
     return BusinessException(
@@ -414,6 +416,10 @@ async def prepare_management(
         if (
             object_id not in catalog.objects
             or catalog.objects[object_id].domain_kind != "tenant"
+            or (
+                operation in {"preview", "publish"}
+                and object_id not in ROLE_CONFIGURABLE_OBJECTS
+            )
         ):
             raise BusinessException(
                 422, "业务对象不可配置", error_code="FIELD_POLICY_INVALID"
@@ -545,6 +551,7 @@ async def prepare_management(
             }
             for obj in catalog.objects.values()
             if obj.domain_kind == "tenant"
+            and obj.object_id in ROLE_CONFIGURABLE_OBJECTS
         ]
         page = values[start : start + size]
         return wire(

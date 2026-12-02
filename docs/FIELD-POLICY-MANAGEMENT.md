@@ -32,7 +32,7 @@ Backend/Web 0.2.0 开发版本提供通用策略候选管理。Backend 当前准
 
 | 方法与相对路径 | 内容 | 专用权限后缀 |
 | --- | --- | --- |
-| GET `catalog` | 对象/字段/Access/硬上限/脱敏/推荐元数据 | view |
+| GET `catalog` | 角色可配置对象及其字段、用途、脱敏和推荐元数据 | view |
 | GET `roles` | 当前租户角色ID锚点及当前允许读取的角色字段 | view |
 | GET `roles/{roleId}/objects/{objectId}` | 角色对象候选规则、绑定版本与能力 | view |
 | POST `roles/{roleId}/objects/{objectId}/preview` | 绑定当前事实的签名预览 | view |
@@ -43,6 +43,8 @@ Backend/Web 0.2.0 开发版本提供通用策略候选管理。Backend 当前准
 | POST `manifests/{manifestId}/ready`、`activate` | 当前资格下标记待激活、原子激活完整租户候选 | edit、activate |
 | POST `freeze` | 冻结对象及其依赖闭包 | activate |
 | GET `requests/{requestId}` | 当前 actor 的持久回执或 null | view |
+
+角色编辑器列出用户（`system.user`）、数据范围演示（`system.data_scope_demo`）和部门（`system.dept`）。向其他对象预览或保存角色规则时，管理 API 返回 HTTP 422 和 `FIELD_POLICY_INVALID`。活动清单中的历史绑定继续参与运行时判定。
 
 成功包装为 `{code: 200, msg, data}`。新管理协议的所有 ID、version、epoch 均为十进制字符串，包括 `expectedVersion` 和 `expectedBindingVersion`；不要转换为 JS number。catalog/roles 使用 `cursor`、`limit`（1–100）和 `nextCursor`，属于有界控制面游标协议；catalog另有 `complete`，每个对象包含完整字段目录。目录摘要、租户、head或epoch不一致时客户端拒绝使用拼接结果。目录上限沿用内核64对象、每对象256字段；不会把截断结果标记为完整。
 
