@@ -9,27 +9,32 @@ from sqlalchemy import delete, insert, select, update
 from app.core.exceptions import BusinessException
 from app.db.authorization_field_management_owner import FieldManagementOwner
 from app.db.base import role_menus
+from app.modules.system.field_policy.ordinary_catalog import ordinary_catalog
 from app.modules.system.models.field_policy import FieldPolicyHead, FieldPolicyRevision
 from app.modules.system.models.menu import Menu
 from app.modules.system.models.user_field_policy import UserFieldPolicyState
+from tests.modules.system.test_generic_policy_owner import (
+    admin_sessions as _admin_sessions,
+)
 from tests.modules.system.test_generic_policy_owner import (  # noqa: F401
-    admin_sessions,
-    generic_sessions,
     plan_sessions,
-    policies,
     policy_sessions,
 )
-from tests.modules.system.test_generic_policy_owner import (
-    managed as managed,
-)
+from tests.modules.system.test_generic_policy_persistence import seed_policy_object
 from tests.modules.system.test_planned_user_field_policy import TENANT
 from tests.modules.system.test_user_field_policy_admin_owner import grant
 from tools.ops.policy_preparation_identity import require_preparation_administrators
 
+admin_sessions = _admin_sessions
+DEMO = "system.data_scope_demo"
 
-async def call(
-    managed, operation, payload=None, *, role_id=201, object_id="sample.item"
-):
+
+@pytest.fixture
+async def managed(admin_sessions):
+    return await seed_policy_object(admin_sessions, ordinary_catalog().objects[DEMO])
+
+
+async def call(managed, operation, payload=None, *, role_id=201, object_id=DEMO):
     factory, _, catalog = managed
     async with factory() as db:
         return await FieldManagementOwner().execute(
@@ -69,7 +74,7 @@ def draft(document):
         "expectedBindingVersion": document["bindingVersion"],
         "rules": [
             {
-                "fieldId": "name",
+                "fieldId": "title",
                 "access": {
                     "operation": "read",
                     "purpose": "management.read",
@@ -107,7 +112,7 @@ async def test_preview_save_round_trip_separates_active_and_preserves_receipt(ma
     payload = draft(document)
     preview = await call(managed, "preview", payload)
     assert preview["safeSamples"] == []
-    assert preview["diff"][0]["fieldId"] == "name"
+    assert preview["diff"][0]["fieldId"] == "title"
     save = payload | {
         "previewDigest": preview["previewDigest"],
         "reason": "candidate only",

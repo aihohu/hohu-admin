@@ -38,18 +38,20 @@ generic_sessions = _generic_sessions
 
 @pytest.fixture
 async def policies(generic_sessions):
-    factory, plain = generic_sessions
-    catalog = Catalog(
-        (
-            ObjectSpec(
-                "sample.item",
-                "tenant",
-                "sample.scope",
-                (FieldSpec("name", "string", (Access("read", "management.read"),)),),
-            ),
+    return await seed_policy_object(
+        generic_sessions,
+        ObjectSpec(
+            "sample.item",
+            "tenant",
+            "sample.scope",
+            (FieldSpec("name", "string", (Access("read", "management.read"),)),),
         ),
-        (),
     )
+
+
+async def seed_policy_object(generic_sessions, obj):
+    factory, plain = generic_sessions
+    catalog = Catalog((obj,), ())
     action, adapter = catalog_parts(catalog)
     async with plain() as db:
         await db.execute(
@@ -65,10 +67,10 @@ async def policies(generic_sessions):
         await db.execute(
             insert(FieldCatalogObject).values(
                 catalog_digest=catalog.digest,
-                object_id="sample.item",
-                domain_kind="tenant",
-                schema_digest=digest(primitive(catalog.objects["sample.item"])),
-                adapter_version="sample.scope",
+                object_id=obj.object_id,
+                domain_kind=obj.domain_kind,
+                schema_digest=digest(primitive(obj)),
+                adapter_version=obj.scope_adapter,
             )
         )
         for tid in (0, 1):
@@ -80,7 +82,7 @@ async def policies(generic_sessions):
             await db.execute(
                 insert(FieldPolicyObjectState).values(
                     tenant_id=tid,
-                    object_id="sample.item",
+                    object_id=obj.object_id,
                     catalog_digest=catalog.digest,
                 )
             )
