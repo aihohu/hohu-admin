@@ -33,6 +33,8 @@ def release_chain():
         "e020f3a00001",
         "e020f3b00001",
         "e020ac100001",
+        "e020ac100002",
+        "e020ac100003",
     ]
     return [item.module for item in revisions]
 
@@ -81,6 +83,14 @@ def apply_steps(connection, modules, direction):
 async def test_fresh_install_preserves_security_triggers(migration_connection):
     connection = migration_connection
     await connection.run_sync(apply_steps, release_chain(), "upgrade")
+    assert (
+        await connection.scalar(
+            sa.text(
+                "SELECT function_field_defaults FROM sys_tenant WHERE tenant_id = 0"
+            )
+        )
+        is True
+    )
     triggers = set(
         await connection.scalars(
             sa.text(
@@ -121,6 +131,51 @@ async def test_fresh_install_preserves_security_triggers(migration_connection):
         )
         == 2
     )
+
+
+async def test_chat_defaults_preserve_preexisting_tenant(migration_connection):
+    connection = migration_connection
+    chain = release_chain()
+    boundary = next(
+        i for i, step in enumerate(chain) if step.revision == "e020ac100002"
+    )
+    await connection.run_sync(apply_steps, chain[:boundary], "upgrade")
+    await connection.execute(
+        sa.text(
+            "INSERT INTO sys_role (role_id, tenant_id, role_name, role_code, status) VALUES (9001, 0, 'Existing role', 'R_EXISTING', '1')"
+        )
+    )
+    await connection.run_sync(apply_steps, chain[boundary:], "upgrade")
+    assert (
+        await connection.scalar(
+            sa.text(
+                "SELECT function_field_defaults FROM sys_tenant WHERE tenant_id = 0"
+            )
+        )
+        is False
+    )
+
+
+async def test_existing_chat_tenant_keeps_department_permissions_on_upgrade(
+    migration_connection,
+):
+    connection = migration_connection
+    chain = release_chain()
+    await connection.run_sync(apply_steps, chain[:-1], "upgrade")
+    await connection.execute(
+        sa.text(
+            "INSERT INTO sys_role (role_id,tenant_id,role_name,role_code,status) VALUES (9001,0,'Contact reader','R_CONTACT','1')"
+        )
+    )
+    await connection.run_sync(apply_steps, chain[-1:], "upgrade")
+    flags = (
+        await connection.execute(
+            sa.text(
+                "SELECT function_field_defaults, department_contact_defaults FROM sys_tenant WHERE tenant_id=0"
+            )
+        )
+    ).one()
+    assert tuple(flags) == (True, False)
 
 
 async def test_control_upgrade_preserves_old_public_bytes_as_unknown(

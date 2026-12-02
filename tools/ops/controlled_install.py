@@ -22,7 +22,7 @@ from app.utils.validators import validate_password
 from tools.ops import authorization_maintenance as ops
 from tools.ops.policy_preparation_assets import PreparationAssets
 
-REVISION = "e020ac100001"
+REVISION = "e020ac100003"
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -80,6 +80,8 @@ async def migrate(guard, bootstrap):
                     ("e020f2c00001",),
                     ("e020f3a00001",),
                     ("e020f3b00001",),
+                    ("e020ac100001",),
+                    ("e020ac100002",),
                     (REVISION,),
                 }:
                     raise ops._required()

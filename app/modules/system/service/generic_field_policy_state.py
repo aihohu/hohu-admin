@@ -26,7 +26,16 @@ def _unavailable():
     )
 
 
-async def read_manifest(db, *, tenant_id, manifest_id, expected_digest, catalog):
+async def read_manifest(
+    db,
+    *,
+    tenant_id,
+    manifest_id,
+    expected_digest,
+    catalog,
+    load_grants=True,
+    department_defaults=None,
+):
     row = (
         (
             await db.execute(
@@ -48,20 +57,31 @@ async def read_manifest(db, *, tenant_id, manifest_id, expected_digest, catalog)
     ):
         raise _unavailable()
     r, i = Revision.__table__, Item.__table__
+    # Each sealed item has a composite FK to the exact immutable revision and
+    # rules digest. A stamp needs these identities, never the role's grants.
+    statement = select(i)
+    if load_grants:
+        statement = statement.add_columns(
+            r.c.rules.cast(Text).label("rules_text")
+        ).join(
+            r,
+            (i.c.tenant_id == r.c.tenant_id)
+            & (i.c.role_id == r.c.role_id)
+            & (i.c.object_id == r.c.object_id)
+            & (i.c.revision_id == r.c.revision_id),
+        )
+        if department_defaults is not None:
+            statement = statement.add_columns(
+                r.c.rules["department_defaults"]
+                .as_boolean()
+                .label("department_defaults")
+            )
     items, grants, last = [], [], (0, "")
     while True:
         page = (
             (
                 await db.execute(
-                    select(i, r.c.rules.cast(Text).label("rules_text"))
-                    .join(
-                        r,
-                        (i.c.tenant_id == r.c.tenant_id)
-                        & (i.c.role_id == r.c.role_id)
-                        & (i.c.object_id == r.c.object_id)
-                        & (i.c.revision_id == r.c.revision_id),
-                    )
-                    .where(
+                    statement.where(
                         i.c.tenant_id == tenant_id,
                         i.c.manifest_id == manifest_id,
                         tuple_(i.c.role_id, i.c.object_id) > last,
@@ -76,17 +96,24 @@ async def read_manifest(db, *, tenant_id, manifest_id, expected_digest, catalog)
         if not page:
             break
         for item in page:
+            if (
+                department_defaults is not None
+                and item["object_id"] == "system.dept"
+                and item["department_defaults"] is True
+            ):
+                department_defaults.add(str(item["role_id"]))
             if item["catalog_digest"] != catalog.digest:
                 raise _unavailable()
-            grants.extend(
-                documents_for(catalog).rules(
-                    tenant_id,
-                    item["role_id"],
-                    item["object_id"],
-                    item["rules_digest"],
-                    item["rules_text"],
+            if load_grants:
+                grants.extend(
+                    documents_for(catalog).rules(
+                        tenant_id,
+                        item["role_id"],
+                        item["object_id"],
+                        item["rules_digest"],
+                        item["rules_text"],
+                    )
                 )
-            )
             items.append(
                 {
                     "role_id": str(item["role_id"]),

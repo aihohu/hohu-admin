@@ -6,6 +6,8 @@ Backend/Web 0.2.0 开发版本提供通用策略候选管理。Backend 当前准
 
 普通角色获准查看用户后，可按其数据范围使用审核过的普通字段。「仅限制所选字段」按读取、查询用途登记例外，手机号、邮箱和关系字段可以单独授权。「仅允许所选字段」从空白选择，或从该角色的活动权限复制。列表中获准的手机号和邮箱继续脱敏。保存候选后，显式激活才会改变下一次列表请求。
 
+新装及新建租户中，具备用户查看功能的角色默认可在自己的数据范围内看到手机号和邮箱的掩码。管理员可以在「仅限制所选字段 → 读取」中选择要隐藏的联系方式。「仅允许所选字段」按已选字段显示，联系方式同样最多显示掩码。按原值筛选、导出及写入分别检查各自用途。已经有账号、角色或策略的租户升级时沿用原有授权规则。
+
 管理 API 的用户对象草稿支持 `listPolicy`，模式值为 `restrict_selected` 或 `allow_selected`，`read`、`query` 为字段标识数组。限制模式下可选的 `sensitive.read`、`sensitive.query` 指定单独开放的敏感字段。对象响应给出可选字段以及其余用途的规则，预览摘要绑定模式和全部选择。修改其余用途须保留当前列表模式。
 
 用户列表在同租户内按具备 `system:user:list` 的角色各自的数据范围取并集。范围内的显式拒绝优先。查询支持部门范围 `deptId`、手机号排序 `sortBy=userPhone` 及 `sortOrder=asc|desc`。筛选和排序需要覆盖整个请求范围的对应用途权限，失败返回 403。总数和分页应用相同行条件，禁止读取的业务键从记录中省略，获准的空值保留。
@@ -30,7 +32,7 @@ Backend/Web 0.2.0 开发版本提供通用策略候选管理。Backend 当前准
 
 | 方法与相对路径 | 内容 | 专用权限后缀 |
 | --- | --- | --- |
-| GET `catalog` | 对象/字段/Access/硬上限/脱敏/推荐元数据 | view |
+| GET `catalog` | 角色可配置对象及其字段、用途、脱敏和推荐元数据 | view |
 | GET `roles` | 当前租户角色ID锚点及当前允许读取的角色字段 | view |
 | GET `roles/{roleId}/objects/{objectId}` | 角色对象候选规则、绑定版本与能力 | view |
 | POST `roles/{roleId}/objects/{objectId}/preview` | 绑定当前事实的签名预览 | view |
@@ -42,6 +44,8 @@ Backend/Web 0.2.0 开发版本提供通用策略候选管理。Backend 当前准
 | POST `freeze` | 冻结对象及其依赖闭包 | activate |
 | GET `requests/{requestId}` | 当前 actor 的持久回执或 null | view |
 
+角色编辑器列出用户（`system.user`）、数据范围演示（`system.data_scope_demo`）和部门（`system.dept`）。向其他对象预览或保存角色规则时，管理 API 返回 HTTP 422 和 `FIELD_POLICY_INVALID`。活动清单中的历史绑定继续参与运行时判定。
+
 成功包装为 `{code: 200, msg, data}`。新管理协议的所有 ID、version、epoch 均为十进制字符串，包括 `expectedVersion` 和 `expectedBindingVersion`；不要转换为 JS number。catalog/roles 使用 `cursor`、`limit`（1–100）和 `nextCursor`，属于有界控制面游标协议；catalog另有 `complete`，每个对象包含完整字段目录。目录摘要、租户、head或epoch不一致时客户端拒绝使用拼接结果。目录上限沿用内核64对象、每对象256字段；不会把截断结果标记为完整。
 
 对象预览请求包含 `catalogDigest`、`expectedVersion`、`expectedBindingVersion`、`rules`。每条规则仅允许 `fieldId`、`access: {operation, purpose, use}`、`effect`、`level`、`maskId`。保存额外包含 `previewDigest`、规范小写 UUID `requestId`、1–500字符的可打印 `reason`。manifest预览只需要 catalog/head；封存额外需要签名、请求ID、原因。冻结包含 `expectedVersion`、`expectedEpoch`、`objectId`、请求ID和原因。
@@ -52,7 +56,7 @@ Backend/Web 0.2.0 开发版本提供通用策略候选管理。Backend 当前准
 
 ## 激活与完整准备
 
-部署方设置 `FIELD_POLICY_QUALIFICATION_FILE`，提供受保护的 schema 2 验收资格（最大1MiB）。记录绑定当前40位 `RELEASE_BUILD_SHA`、迁移 `e020ac100001`、目录/动作/适配器摘要、完整对象集合、十项验收证据和最长24小时有效期。旧用户单对象资格文件不能代替。文件在数据库锁外读取，锁内再次校验绑定与有效期；浏览器不能上传资格、路径或身份声明。缺失、过期或漂移时可以修复候选，不能 ready/activate。
+部署方设置 `FIELD_POLICY_QUALIFICATION_FILE`，提供受保护的 schema 2 验收资格（最大1MiB）。记录绑定当前40位 `RELEASE_BUILD_SHA`、迁移 `e020ac100003`、目录/动作/适配器摘要、完整对象集合、十项验收证据和最长24小时有效期。旧用户单对象资格文件不能代替。文件在数据库锁外读取，锁内再次校验绑定与有效期；浏览器不能上传资格、路径或身份声明。缺失、过期或漂移时可以修复候选，不能 ready/activate。
 
 ready/activate 使用闭集请求：`requestId`、`reason`、`expectedVersion`、`expectedEpoch`、`catalogDigest`、`candidateManifestDigest`。路径中的 `manifestId` 必须匹配当前候选，不能指向其他清单。服务端返回 `candidateManifestId`、`readyUntil`、`canReady`、`canActivate` 和稳定阻断码。两步分别确认本租户完整候选，ready最长15分钟，不能自动继续activate。修改候选、epoch或资格使原ready失效；同一事务更新全部对象与用户兼容镜像、审计、回执及epoch。新用途和未配置规则不自动获得许可。
 
@@ -115,3 +119,19 @@ Web 列、搜索和表单使用这些能力；修改仅发送用户显式改动�
 在系统管理 → 角色管理的角色行选择「权限配置」。用户列表的读取与查询在菜单树旁配置，窄屏显示在树下方。只有菜单管理权限的管理员可从角色行打开菜单编辑器。其他对象仍按目录登记的用途编辑候选草稿，「默认推荐配置」「全部允许」「全部拒绝」作用于相应规则。预览展示授权差异。自定义功能按钮使用服务端为该动作声明的字段用途。
 
 角色、部门和菜单的业务表单从当前受保护快照加载，支持稀疏修改、只写字段和脱敏替换；菜单、Agent、部门成员编辑器先证明完整集合再开放保存。角色状态/数据范围、菜单注册等专用动作仍沿用原授权协议。接口、来源与限制见[关系对象读取](RELATION-FIELD-PROJECTION.md)。候选管理或受控准备成功不代表当前部署具备全系统生产激活资格。
+
+### 部门联系方式与已有租户的默认权限切换
+
+新装租户的用户、部门电话和邮箱默认展示服务端掩码。在角色管理中选择部门对象，可以分别设置电话、邮箱的读取、新增和修改。选择「隐藏」且激活后，该角色适用的记录从下一次请求起省略对应字段。部门选择器只交付选项所需信息。单独保存部门联系方式例外后，普通部门字段继续跟随该角色的功能与数据范围；已有完整允许清单的其他限制继续有效。
+
+启用部门联系方式默认规则后，编辑已有部门允许清单时，只需提交本次要保留的电话、邮箱规则。省略某条联系方式规则会从该允许清单中移除它。其他字段的规则可省略，也可原样回传，服务端会完整保留。显式新增或修改其他字段的规则时，预览和保存均返回 `422 FIELD_POLICY_INVALID`，候选版本保持不变。
+
+已有租户可以在角色权限配置的「本租户待生效的权限配置」打开「预览租户默认权限变更」。页面按角色列出扩大、收紧、活动允许清单中的隐含限制和显式拒绝，以及尚待激活的修订差异。已经启用用户和普通聊天默认规则的租户只预览新增的部门影响。用户与 AI 工具的展示继续受适用行范围、来源字段及 Agent、模型授权约束。
+
+租户超级管理员凭字段策略查看权限逐页核对。完整预览后，填写变更理由，选择「确认切换默认权限」。弹窗显示租户、角色数及授权扩大和收紧的条数。选择「取消」可继续核对。选择「启用本次已核对的默认权限」要求激活权限和当前服务端激活资格。生效后的第一次请求按新默认处理。其他角色草稿继续保留在候选中。
+
+管理 API 使用同一业务库和当前租户身份。
+
+- `GET /system/field-policy/defaults/preview` 从 `cursor=0` 开始。继续核对时，把上一页返回的 `nextCursor`、`stamp`、`review` 分别作为 `cursor`、`stamp`、`review` 传入。全租户角色均已列出后，最后一页的 `review` 可在五分钟内用于确认。只有局部角色可见时，仍可阅读这些角色的影响。
+- `POST /system/field-policy/defaults/confirm` 提交最后一页的 `stamp`、`review`、`expectedVersion`（对应 `headVersion`）、`expectedEpoch`（对应 `epoch`），以及 `confirmed: true`、`reason` 和 UUID `requestId`。预览过期或期间授权发生变化返回 409，需要重新预览。
+- 成功回执包含本次核对的角色数、变更摘要、开关前后状态及新版本。开关、授权版本、审计和回执在同一事务中写入。相同请求重试返回同一回执；响应丢失后，原操作者可用 `GET /system/field-policy/requests/{requestId}` 核实结果。

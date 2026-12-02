@@ -325,7 +325,7 @@ class ConversationService:
         )
 
     async def project_locked_messages(
-        self, db, *, current_user, messages, completion_states
+        self, db, *, current_user, messages, completion_states, model_context=False
     ):
         """Shared DTO projection; the caller supplies its coherent completion snapshot."""
         tenant = get_bound_tenant_context(current_user)
@@ -336,12 +336,26 @@ class ConversationService:
         )
 
         projected: list[MessageOut | MessageTombstoneOut] = []
+        lookup_cards = []
         delivery = await message_delivery(db, actor=current_user, tenant=tenant)
+        previous_inputs = (
+            await delivery.previous_authored_inputs(messages)
+            if delivery and not model_context
+            else set()
+        )
         for message in messages:
             if message.role == "user":
                 projected.append(
                     await delivery.project(message)
-                    if delivery is not None and await delivery.body_visible(message)
+                    if delivery is not None
+                    and await delivery.body_visible(
+                        message,
+                        own_text=not model_context
+                        and (
+                            message.authored_text
+                            or message.message_id in previous_inputs
+                        ),
+                    )
                     else MessageTombstoneOut(
                         message_id=message.message_id, role=message.role
                     )
@@ -405,6 +419,11 @@ class ConversationService:
                             value=output.tool_calls,
                         )
                     )
+                    lookup_cards.extend(
+                        (card, lineage.subject_refs)
+                        for card in output.tool_calls
+                        if card.get("tool") == "user.lookup" and card.get("ui")
+                    )
                 projected.append(output)
             else:
                 receipt = await result_projection_service.deletion_receipt(
@@ -443,6 +462,8 @@ class ConversationService:
                         role=message.role,
                     )
                 )
+        if lookup_cards:
+            await delivery.clip_lookup_cards(lookup_cards)
         return projected
 
     @staticmethod

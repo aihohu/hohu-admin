@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     FetchedValue,
@@ -10,6 +11,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     func,
+    true,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -103,6 +105,12 @@ class Tenant(Base):
     )
     bootstrap_key_hash: Mapped[str | None] = mapped_column(
         String(64), nullable=True, comment="tenant bootstrap 幂等键 SHA-256"
+    )
+    function_field_defaults: Mapped[bool] = mapped_column(
+        Boolean, server_default=true()
+    )
+    department_contact_defaults: Mapped[bool] = mapped_column(
+        Boolean, server_default=true()
     )
     bootstrap_fingerprint: Mapped[str | None] = mapped_column(
         String(64),

@@ -1352,7 +1352,15 @@ class ChatCandidate:
         return actions, logs
 
     async def messages(
-        self, db, tx, *, tenant, actor_user_version, conversation_id, detail=False
+        self,
+        db,
+        tx,
+        *,
+        tenant,
+        actor_user_version,
+        conversation_id,
+        detail=False,
+        model_context=False,
     ):
         conversation, actor = await self._lock(
             db,
@@ -1386,6 +1394,7 @@ class ChatCandidate:
             current_user=actor,
             messages=[message for message in messages if message.is_active],
             completion_states=states,
+            model_context=model_context,
         )
         for output in projected:
             if getattr(output, "content", None):

@@ -129,6 +129,7 @@ class AiMessage(Base):
     field_authority: Mapped[dict | None] = mapped_column(
         JSONB(none_as_null=True), nullable=True
     )
+    authored_text: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     subject_refs: Mapped[list[dict] | None] = mapped_column(JSON, nullable=True)
     subject_refs_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     data_scope_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)

@@ -14,6 +14,7 @@ from app.modules.system.field_policy.evaluator import (
 from app.modules.system.field_policy.ordinary_catalog import production_catalog
 from app.modules.system.field_policy.transfer_catalog import transfer_user_grants
 from app.modules.system.field_policy.user_fields import USER_FIELDS
+from app.modules.system.field_policy.user_list_policy import user_list_roles
 from app.modules.system.models.field_policy import FieldPolicyHead
 from app.modules.system.models.user import User
 from app.modules.system.service.generic_field_policy_service import (
@@ -53,12 +54,18 @@ _LABELS = {
 }
 
 
+def lookup_display_field(label):
+    if not isinstance(label, str) or not label.startswith("page.system.user."):
+        return None
+    return _LABELS.get(label.removeprefix("page.system.user."))
+
+
 def _denied(code="FIELD_WRITE_DENIED"):
     return AuthorizationException("所需字段未获授权", error_code=code)
 
 
 class UserAIFields:
-    async def context(self, db, tx, *, tenant, version):
+    async def context(self, db, tx, *, tenant, version, list_read=False):
         actor = await load_current_user(db, tenant=tenant, actor_user_version=version)
         role_ids = tuple(str(r.role_id) for r in actor.roles if r.status == "1")
         if (
@@ -80,6 +87,7 @@ class UserAIFields:
                 catalog=production_catalog(),
                 object_id="system.user",
                 role_ids=role_ids,
+                read_default_roles=user_list_roles(actor.roles) if list_read else (),
             )
             active = transfer_user_grants(tenant.tenant_id, grants)
         return await user_field_context.load(
@@ -107,7 +115,13 @@ class UserAIFields:
     async def before(self, db, tx, *, tenant, version, tool, args, preflight):
         if tool not in SUPPORTED:
             return None
-        context = await self.context(db, tx, tenant=tenant, version=version)
+        context = await self.context(
+            db,
+            tx,
+            tenant=tenant,
+            version=version,
+            list_read=tool in {"user.lookup", "user.list"},
+        )
         await assert_user_query_coverage(
             db,
             tx,
@@ -260,7 +274,7 @@ class UserAIFields:
                         output.update({key: row[key] for key in keys if key in row})
                 visible = []
                 for item in ui.get("fields", []):
-                    name = _LABELS.get(item["label"].rsplit(".", 1)[-1])
+                    name = lookup_display_field(item["label"])
                     if name is not None and decision.fields[name].allowed:
                         value = project_user_values(
                             raw_values={name: item["value"]},

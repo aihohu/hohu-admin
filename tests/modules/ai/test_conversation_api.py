@@ -49,6 +49,7 @@ def _allowed_field_projection():
     # DTO ordering/URL units isolate the current field owner. Committed owner
     # tests cover real source receipts, current field decisions and rollback.
     return SimpleNamespace(
+        previous_authored_inputs=AsyncMock(return_value=set()),
         body_visible=AsyncMock(return_value=True),
         project=AsyncMock(side_effect=MessageOut.model_validate),
     )
@@ -66,6 +67,7 @@ def _message(
         conversation_id=8001,
         parent_message_id=None,
         role=role,
+        authored_text=False,
         message_type="text",
         content=content,
         parts=None,

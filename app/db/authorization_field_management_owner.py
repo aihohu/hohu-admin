@@ -37,11 +37,12 @@ PERMISSIONS = {
             "receipt",
             "preview",
             "manifest-preview",
+            "defaults-preview",
         ),
         "view",
     ),
     **dict.fromkeys(("publish", "build", "ready"), "edit"),
-    **dict.fromkeys(("activate", "freeze"), "activate"),
+    **dict.fromkeys(("activate", "freeze", "defaults-confirm"), "activate"),
 }
 
 
@@ -60,7 +61,14 @@ class FieldManagementOwner:
         manifest_id=None,
     ):
         require_candidate_session(db)
-        writing = operation in {"publish", "build", "freeze", "ready", "activate"}
+        writing = operation in {
+            "publish",
+            "build",
+            "freeze",
+            "ready",
+            "activate",
+            "defaults-confirm",
+        }
         try:
             qualification = read_server_qualification(catalog=catalog)
             with bounded_authorization_reads(
@@ -87,7 +95,10 @@ class FieldManagementOwner:
                         not in collect_user_permission_codes(actor)
                     ):
                         raise forbidden()
-                    if operation in {"ready", "activate"} and qualification is None:
+                    if (
+                        operation in {"ready", "activate", "defaults-confirm"}
+                        and qualification is None
+                    ):
                         raise BusinessException(
                             409,
                             "需要当前全系统字段资格",
