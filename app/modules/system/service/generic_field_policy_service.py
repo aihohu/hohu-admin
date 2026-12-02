@@ -10,6 +10,7 @@ from sqlalchemy import Engine, Text, select, tuple_
 
 from app.core.authorization_plan import LockPlan, NewResource, ResourceKey
 from app.core.authorization_plan import ResourceKind as K
+from app.core.config import settings
 from app.core.exceptions import BusinessException
 from app.core.field_policy.contracts import canonical, identity, require
 from app.core.field_policy.documents import (
@@ -19,7 +20,20 @@ from app.core.field_policy.documents import (
 from app.core.id_generator import next_id
 from app.core.tenant_scope import require_tenant_context
 from app.db.authorization_plan_session import AuthorizationPlanSession
-from app.modules.system.field_policy.user_list_policy import DEFAULT, selected_grants
+from app.modules.system.field_policy.defaults_review import defaults_stamp, open_review
+from app.modules.system.field_policy.department_defaults import (
+    CONTACT_MASKS,
+    DEPT,
+    cap_contact,
+    department_grants,
+    function_allows,
+)
+from app.modules.system.field_policy.management_preview import stale
+from app.modules.system.field_policy.user_list_policy import (
+    DEFAULT,
+    selected_grants,
+    with_contact_defaults,
+)
 from app.modules.system.field_policy.user_list_policy import (
     load_policy_rules as load_rules,
 )
@@ -48,6 +62,10 @@ from app.modules.system.models.field_policy import (
     FieldPolicyRevision as Revision,
 )
 from app.modules.system.models.role import Role
+from app.modules.system.models.tenant import Tenant
+from app.modules.system.models.user_field_policy import (
+    UserFieldPolicyGlobalGuard as Guard,
+)
 from app.modules.system.models.user_field_policy import UserFieldPolicyState as Barrier
 from app.modules.system.service.authorization_read_budget import (
     AuthorizationReadBudget,
@@ -91,6 +109,7 @@ def command_bytes(command):
     extra = {
         "publish": {"role_id", "object_id", "binding_version", "rules"},
         "archive": {"role_id", "object_id", "binding_version"},
+        "migrate": {"stamp", "review", "actor_version", "expected_epoch"},
         "build": set(),
         "ready": {"expected_epoch"},
         "activate": {"expected_epoch"},
@@ -152,10 +171,21 @@ class GenericFieldPolicyService:
         # Keys are live authorization transactions, never sessions or actor IDs.
         # Values contain no ORM rows, transaction references or mutable admission.
         self._active_facts = WeakKeyDictionary()
+        self._stamp_facts = WeakKeyDictionary()
         self.list_snapshots = SnapshotCache()
 
     async def load_active(
-        self, db, tx, *, tenant_id, catalog, object_id, role_ids, list_defaults=False
+        self,
+        db,
+        tx,
+        *,
+        tenant_id,
+        catalog,
+        object_id,
+        role_ids,
+        list_defaults=False,
+        read_default_roles=(),
+        department_roles=None,
     ):
         grants = await self.load_active_objects(
             db,
@@ -165,6 +195,8 @@ class GenericFieldPolicyService:
             object_ids={object_id},
             role_ids=role_ids,
             list_defaults=list_defaults,
+            read_default_roles=read_default_roles,
+            department_roles=department_roles,
         )
         if grants is None:
             raise failure()
@@ -180,12 +212,23 @@ class GenericFieldPolicyService:
         object_ids,
         role_ids,
         list_defaults=False,
+        read_default_roles=(),
+        department_roles=None,
         reuse_list_snapshot=False,
+        stamp_only=False,
     ):
         """Read one active manifest for all dependencies. Only a missing head returns None."""
         tx.assert_session(db)
         tx.assert_barrier(tenant_id)
         require(bool(object_ids))
+        require(
+            not stamp_only
+            or (
+                object_ids == {"ai.message"}
+                and role_ids == ()
+                and not reuse_list_snapshot
+            )
+        )
         require(type(role_ids) is tuple and len(role_ids) <= 4096)
         for role_id in role_ids:
             identity(role_id)
@@ -217,12 +260,15 @@ class GenericFieldPolicyService:
 
             async def load_verified():
                 await self._catalog(db, catalog)
+                department_followers = set()
                 _, items, grants = await read_manifest(
                     db,
                     tenant_id=tenant_id,
                     manifest_id=head["active_manifest_id"],
                     expected_digest=head["active_manifest_digest"],
                     catalog=catalog,
+                    load_grants=not stamp_only,
+                    department_defaults=None if stamp_only else department_followers,
                 )
                 object_digests = tuple(
                     (
@@ -238,10 +284,13 @@ class GenericFieldPolicyService:
                     )
                     for name in catalog.objects
                 )
-                bound = frozenset(
-                    i["role_id"] for i in items if i["object_id"] == "system.user"
+                bound = frozenset((i["object_id"], i["role_id"]) for i in items)
+                return (
+                    tuple(grants),
+                    object_digests,
+                    bound,
+                    frozenset(department_followers),
                 )
-                return tuple(grants), object_digests, bound
 
             bind = db.get_bind() if reuse_list_snapshot else None
             if isinstance(bind, Engine) and tx.holds_shared_read_barriers(tenant_id):
@@ -249,12 +298,13 @@ class GenericFieldPolicyService:
                     (bind, bind.pool, *cache_key), load_verified
                 )
             else:
-                cached = self._active_facts.get(tx)
+                cache = self._stamp_facts if stamp_only else self._active_facts
+                cached = cache.get(tx)
                 if cached is None or cached[0] != cache_key:
                     cached = (cache_key, await load_verified())
-                    self._active_facts[tx] = cached
+                    cache[tx] = cached
                 facts = cached[1]
-            grants, object_digests, bound = facts
+            grants, object_digests, bound, department_followers = facts
             expected = dict(object_digests)
             if any(
                 state["active_object_digest"] != expected[name]
@@ -262,23 +312,61 @@ class GenericFieldPolicyService:
             ):
                 raise failure()
             defaults = ()
-            if list_defaults and "system.user" in states:
+            if "system.user" in states and (
+                list_defaults or read_default_roles and head["function_field_defaults"]
+            ):
+                policy = (
+                    with_contact_defaults(DEFAULT)
+                    if head["function_field_defaults"]
+                    else DEFAULT
+                )
+                eligible = (
+                    selected_roles
+                    if list_defaults
+                    else selected_roles.intersection(read_default_roles)
+                )
                 defaults = tuple(
                     g
-                    for rid in sorted(selected_roles - bound)
-                    for g in selected_grants(tenant_id, rid, DEFAULT)
+                    for rid in sorted(eligible)
+                    if ("system.user", rid) not in bound
+                    for g in selected_grants(tenant_id, rid, policy)
+                    if list_defaults
+                    or g.access.purpose in {"management.read", "management.query"}
+                )
+            if DEPT in states and head["department_contact_defaults"]:
+                defaults += tuple(
+                    grant
+                    for rid, facts in (department_roles or {}).items()
+                    if rid in selected_roles
+                    and ((DEPT, rid) not in bound or rid in department_followers)
+                    for grant in department_grants(catalog, tenant_id, rid, *facts)
+                    if rid not in department_followers
+                    or grant.ref.field_id not in CONTACT_MASKS
                 )
             return defaults + tuple(
-                g
+                cap_contact(g)
+                if DEPT in states and head["department_contact_defaults"]
+                else g
                 for g in grants
                 if g.role_id in selected_roles and g.ref.object_id in states
+                if g.ref.object_id != DEPT
+                or g.role_id not in department_followers
+                or function_allows(
+                    g.access, *(department_roles or {}).get(g.role_id, (False, ()))
+                )
             )
 
     async def _head(self, db, tenant_id, *, required=True):
         row = (
             (
                 await db.execute(
-                    select(Head.__table__).where(Head.tenant_id == tenant_id)
+                    select(
+                        Head.__table__,
+                        Tenant.function_field_defaults,
+                        Tenant.department_contact_defaults,
+                    )
+                    .join(Tenant, Tenant.tenant_id == Head.tenant_id)
+                    .where(Head.tenant_id == tenant_id)
                 )
             )
             .mappings()
@@ -358,7 +446,7 @@ class GenericFieldPolicyService:
             raise failure()
         return rows
 
-    async def _bindings(self, db, tenant_id, catalog):
+    async def _bindings(self, db, tenant_id, catalog, *, role_ids=None):
         b, r = Binding.__table__, Revision.__table__
         rows, last = [], (0, "")
         while True:
@@ -375,6 +463,11 @@ class GenericFieldPolicyService:
                         )
                         .where(
                             b.c.tenant_id == tenant_id,
+                            *(
+                                (b.c.role_id.in_(role_ids),)
+                                if role_ids is not None
+                                else ()
+                            ),
                             tuple_(b.c.role_id, b.c.object_id) > last,
                         )
                         .order_by(b.c.role_id, b.c.object_id)
@@ -471,16 +564,21 @@ class GenericFieldPolicyService:
             head = await self._head(db, tid)
             require(head["catalog_digest"] == catalog.digest)
             objects = await self._objects(db, tid, catalog)
-            bindings = await self._bindings(db, tid, catalog)
-            roles = tuple(
-                (
-                    await db.scalars(
-                        select(Role.role_id)
-                        .where(Role.tenant_id == tid)
-                        .order_by(Role.role_id)
-                        .limit(4097)
-                    )
-                ).all()
+            switching = cmd["action"] == "migrate"
+            bindings = () if switching else await self._bindings(db, tid, catalog)
+            roles = (
+                ()
+                if switching
+                else tuple(
+                    (
+                        await db.scalars(
+                            select(Role.role_id)
+                            .where(Role.tenant_id == tid)
+                            .order_by(Role.role_id)
+                            .limit(4097)
+                        )
+                    ).all()
+                )
             )
             require(len(roles) <= 4096)
             if "role_id" in cmd:
@@ -506,6 +604,8 @@ class GenericFieldPolicyService:
             key(K.FIELD_POLICY_HEAD, tid, tid),
             key(K.USER, tid, tenant.actor_user_id),
         }
+        if switching:
+            existing.add(key(K.TENANT, None, tid))
         existing.update(key(K.ROLE, tid, rid) for rid in roles)
         existing.update(
             key(K.FIELD_POLICY_OBJECT, tid, row["object_id"]) for row in objects
@@ -596,7 +696,10 @@ class GenericFieldPolicyService:
                 raise failure("FIELD_POLICY_VERSION_CONFLICT", 409)
             await self._catalog(db, catalog)
             objects = await self._objects(db, tenant.tenant_id, catalog)
-            bindings = await self._bindings(db, tenant.tenant_id, catalog)
+            switching = cmd["action"] == "migrate"
+            bindings = (
+                () if switching else await self._bindings(db, tenant.tenant_id, catalog)
+            )
             for row in bindings:
                 tx.assert_held(
                     key(
@@ -626,7 +729,43 @@ class GenericFieldPolicyService:
             ):
                 changes = dict(READY_FIELDS, head_version=head["head_version"] + 1)
                 user_mirror = None
-                if cmd["action"] in {"publish", "archive"}:
+                switched = {}
+                if switching:
+                    if plan.qualification is None:
+                        raise failure("FIELD_POLICY_ACTIVATION_BLOCKED", 409)
+                    plan.qualification.verify(catalog, settings.RELEASE_BUILD_SHA)
+                    g = await db.scalar(select(Guard.epoch).where(Guard.guard_id == 1))
+                    stamp = defaults_stamp(
+                        tenant.tenant_id, catalog, head, g, barrier["epoch"]
+                    )
+                    if (
+                        cmd["stamp"] != stamp
+                        or head["rollout_state"] != "enforcing"
+                        or not head["active_manifest_id"]
+                        or any(o["mode"] != "enforcing" for o in objects)
+                        or head["function_field_defaults"]
+                        and head["department_contact_defaults"]
+                    ):
+                        raise stale()
+                    count, impact = open_review(
+                        cmd["review"], tenant, cmd["actor_version"], stamp, None
+                    )
+                    await tx.enable_tenant_defaults(tenant.tenant_id, head)
+                    switched = {
+                        "operation": "defaults-confirm",
+                        "stamp": stamp,
+                        "impactDigest": impact,
+                        "rolesReviewed": count,
+                        "previousFunctionFieldDefaults": head[
+                            "function_field_defaults"
+                        ],
+                        "previousDepartmentContactDefaults": head[
+                            "department_contact_defaults"
+                        ],
+                        "functionFieldDefaults": True,
+                        "departmentContactDefaults": True,
+                    }
+                elif cmd["action"] in {"publish", "archive"}:
                     await self._publish(tx, plan, tenant, catalog, cmd, bindings)
                     changes.update(
                         candidate_manifest_id=None, candidate_manifest_digest=None
@@ -653,6 +792,7 @@ class GenericFieldPolicyService:
                     expected={"head_version": head["head_version"]},
                 )
                 result = {
+                    **switched,
                     "headVersion": changes["head_version"],
                     "epoch": b_epoch,
                     "candidateManifestDigest": changes.get(
@@ -689,8 +829,12 @@ class GenericFieldPolicyService:
                         "action": cmd["action"],
                         "reason": cmd["reason"],
                         "request_id": cmd["request_id"],
-                        "before_digest": head["candidate_manifest_digest"],
-                        "after_digest": result["candidateManifestDigest"],
+                        "before_digest": switched.get(
+                            "impactDigest", head["candidate_manifest_digest"]
+                        ),
+                        "after_digest": digest(switched)
+                        if switched
+                        else result["candidateManifestDigest"],
                         "before_version": head["head_version"],
                         "after_version": result["headVersion"],
                         "g_epoch": g_epoch,

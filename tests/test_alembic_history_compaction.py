@@ -21,11 +21,13 @@ def _scripts() -> ScriptDirectory:
 
 def test_history_preserves_release_boundary_and_current_head() -> None:
     scripts = _scripts()
-    assert scripts.get_heads() == ["e020ac100001"]
+    assert scripts.get_heads() == ["e020ac100003"]
     assert scripts.get_bases() == ["bf244f9a8b76"]
     assert [
         (item.revision, item.down_revision) for item in scripts.walk_revisions()
     ] == [
+        ("e020ac100003", "e020ac100002"),
+        ("e020ac100002", "e020ac100001"),
         ("e020ac100001", "e020f3b00001"),
         ("e020f3b00001", "e020f3a00001"),
         ("e020f3a00001", "e020f2c00001"),
@@ -54,6 +56,8 @@ def test_history_preserves_release_boundary_and_current_head() -> None:
         "e020f3a00001_file_delivery_provenance.py",
         "e020f3b00001_conversation_title_provenance.py",
         "e020ac100001_user_list_policy.py",
+        "e020ac100002_chat_field_defaults.py",
+        "e020ac100003_department_defaults.py",
     }
 
 

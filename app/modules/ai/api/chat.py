@@ -650,6 +650,7 @@ async def chat(
             tenant=identity.tenant,
             actor_user_version=identity.user_version,
             conversation_id=conversation_id,
+            model_context=True,
         )
         (
             history,

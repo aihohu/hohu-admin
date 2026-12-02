@@ -246,7 +246,7 @@ def _freeze(value: Any) -> Any:
     raise _invalid()
 
 
-def _mask(value: Any, mask_id: str) -> str | None:
+def mask_user_value(value: Any, mask_id: str) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
@@ -316,6 +316,6 @@ def project_user_values(
                 raise _invalid()
             value = str(value)
         elif level == "masked":
-            value = _mask(value, field.mask_id)
+            value = mask_user_value(value, field.mask_id)
         values[field_id] = _freeze(value)
     return UserProjection(values, access)

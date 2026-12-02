@@ -35,7 +35,7 @@ async def test_preparation_known_complete_surface_starts(assets_present):
     assets = PreparationAssets.__new__(PreparationAssets)
     assets.files = {}
     application = create_app(SimpleNamespace(), assets if assets_present else None)
-    assert len(application.routes) == (19 if assets_present else 17)
+    assert len(application.routes) == (21 if assets_present else 19)
     async with application.router.lifespan_context(application):
         pass
 

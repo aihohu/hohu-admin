@@ -201,7 +201,9 @@ async def test_both_tenants_use_their_own_form_rules_and_epoch(
                 {"roleDesc": "role_desc", "email": "email", "menuName": "menu_name"}[
                     field
                 ]
-            ] == ("plain" if tid == 0 else "hidden")
+            ] == ({"email": "masked"}.get(field, "plain") if tid == 0 else "hidden")
+            if field == "email" and tid == 0:
+                assert data["record"]["email"] == "t**0@example.invalid"
             foreign = await client.get(
                 f"/{surface}/form-context",
                 params={"mode": "update", "recordId": str(base + 1 - tid)},

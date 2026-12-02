@@ -64,6 +64,7 @@ class ListPolicy(FieldSelections):
 
 
 class ObjectDraft(ManifestDraft):
+    department_defaults: bool = False
     list_policy: ListPolicy | None = None
     expected_binding_version: Decimal
     rules: list[RuleInput] = Field(max_length=2048)
@@ -145,10 +146,33 @@ class Page(Closed):
         return value
 
 
+class ConfirmDefaults(Mutation):
+    expected_version: Decimal
+    expected_epoch: Decimal
+    stamp: Digest
+    review: str = Field(min_length=1, max_length=280, pattern=r"^[A-Za-z0-9.]+$")
+    confirmed: bool
+
+    @field_validator("confirmed")
+    @classmethod
+    def explicit(cls, value):
+        if value is not True:
+            raise ValueError("Confirmation required")
+        return value
+
+
+class DefaultsPage(Page):
+    stamp: Digest | None = None
+    review: str | None = Field(default=None, max_length=280, pattern=r"^[A-Za-z0-9.]+$")
+    limit: int = Field(default=10, ge=1, le=25)
+
+
 def parse_management(operation, value):
     schema = {
         "catalog": Page,
         "roles": Page,
+        "defaults-preview": DefaultsPage,
+        "defaults-confirm": ConfirmDefaults,
         "object": Closed,
         "manifest": Closed,
         "preview": ObjectDraft,

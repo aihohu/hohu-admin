@@ -4,15 +4,26 @@ from dataclasses import dataclass, field
 
 from sqlalchemy import and_, case, false, literal, or_, select, true
 
-from app.core.field_policy import Access, project
+from app.core.auth import ensure_ai_chat_use
+from app.core.field_policy import Access, Grant, compile_rules, project
 from app.core.field_policy.contracts import denied, limit
 from app.core.tenant import bind_tenant_context
-from app.modules.system.field_policy.delivery_catalog import READ
+from app.db.base import user_roles
+from app.modules.system.field_policy.delivery_catalog import CHAT_DEFAULT_OBJECTS, READ
+from app.modules.system.models.field_policy import (
+    FieldPolicyHead,
+    FieldPolicyManifest,
+    FieldPolicyManifestItem,
+    FieldPolicyObjectState,
+)
+from app.modules.system.models.role import Role
+from app.modules.system.models.tenant import Tenant
 from app.modules.system.service.relation_read_context import (
     RelationReadContext,
     detached,
     load_relation_read_context,
 )
+from app.modules.system.service.user_field_context import load_current_user
 
 
 @dataclass
@@ -206,6 +217,93 @@ class DeliveryReadContext(RelationReadContext):
         }
 
 
+async def _functional_chat_context(db, tx, tenant, version, catalog, action, obj):
+    tx.assert_session(db)
+    tx.assert_barrier(tenant.tenant_id)
+    actor = await load_current_user(db, tenant=tenant, actor_user_version=version)
+    ensure_ai_chat_use(actor)
+    # All scopes here resolve to the same owner (or explicitly bound Agent).
+    # Use a real enabled chat role; no business object inherits these grants.
+    role = next(
+        r
+        for r in actor.roles
+        if r.status == "1" and any(m.permission == "ai:chat:use" for m in r.menus)
+    )
+    rid = str(role.role_id)
+    grants = tuple(
+        Grant(tenant.tenant_id, rid, use.ref, use.access)
+        for use in catalog.actions[action].uses
+        if use.ref.object_id == obj
+    )
+    return DeliveryReadContext(
+        tenant,
+        actor,
+        compile_rules(catalog, grants),
+        {rid: None},
+        frozenset({"ai:chat:use"}),
+        action,
+    )
+
+
+async def _uses_chat_defaults(db, tenant, catalog, obj):
+    # An existing bound allow-list (including an empty one) stays authoritative.
+    # Inspect only binding keys on the active sealed manifest. Drafts have no effect.
+    head, item = FieldPolicyHead, FieldPolicyManifestItem
+    bound = (
+        select(item.role_id)
+        .join(
+            user_roles,
+            and_(
+                user_roles.c.tenant_id == item.tenant_id,
+                user_roles.c.role_id == item.role_id,
+            ),
+        )
+        .join(
+            Role, and_(Role.tenant_id == item.tenant_id, Role.role_id == item.role_id)
+        )
+        .where(
+            item.tenant_id == tenant.tenant_id,
+            item.manifest_id == head.active_manifest_id,
+            item.object_id == obj,
+            user_roles.c.user_id == tenant.actor_user_id,
+            Role.status == "1",
+        )
+        .correlate(head)
+        .exists()
+    )
+    return (
+        await db.scalar(
+            select(head.tenant_id)
+            .join(Tenant, Tenant.tenant_id == head.tenant_id)
+            .join(
+                FieldPolicyManifest,
+                and_(
+                    FieldPolicyManifest.tenant_id == head.tenant_id,
+                    FieldPolicyManifest.manifest_id == head.active_manifest_id,
+                    FieldPolicyManifest.digest == head.active_manifest_digest,
+                ),
+            )
+            .join(
+                FieldPolicyObjectState,
+                and_(
+                    FieldPolicyObjectState.tenant_id == head.tenant_id,
+                    FieldPolicyObjectState.object_id == obj,
+                ),
+            )
+            .where(
+                head.tenant_id == tenant.tenant_id,
+                Tenant.function_field_defaults.is_(True),
+                head.catalog_digest == catalog.digest,
+                head.rollout_state == "enforcing",
+                FieldPolicyManifest.status == "sealed",
+                FieldPolicyObjectState.mode == "enforcing",
+                ~bound,
+            )
+        )
+        is not None
+    )
+
+
 async def load_delivery_context(
     db, tx, *, tenant, version, action, objects=None, agents=False
 ):
@@ -216,22 +314,34 @@ async def load_delivery_context(
     catalog = production_catalog()
     if action not in catalog.actions:
         raise denied()
-    original = await load_relation_read_context(
-        db,
-        tx,
-        tenant=tenant,
-        actor_user_version=version,
-        action=action,
-        objects=set(objects or catalog.actions[action].object_ids),
-    )
-    context = DeliveryReadContext(
-        original.tenant,
-        original.actor,
-        original.rules,
-        original.scopes,
-        original.permissions,
-        original.action,
-    )
+    chat_object = CHAT_DEFAULT_OBJECTS.get(action)
+    tx.assert_session(db)
+    tx.assert_barrier(tenant.tenant_id)
+    if (
+        chat_object
+        and (objects is None or set(objects) == {chat_object})
+        and await _uses_chat_defaults(db, tenant, catalog, chat_object)
+    ):
+        context = await _functional_chat_context(
+            db, tx, tenant, version, catalog, action, chat_object
+        )
+    else:
+        original = await load_relation_read_context(
+            db,
+            tx,
+            tenant=tenant,
+            actor_user_version=version,
+            action=action,
+            objects=set(objects or catalog.actions[action].object_ids),
+        )
+        context = DeliveryReadContext(
+            original.tenant,
+            original.actor,
+            original.rules,
+            original.scopes,
+            original.permissions,
+            original.action,
+        )
     if tenant.source == "access_token":
         bind_tenant_context(context.actor, tenant)
     if action.startswith(

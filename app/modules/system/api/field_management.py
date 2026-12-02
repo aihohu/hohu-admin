@@ -14,6 +14,7 @@ from app.modules.system.models.user import User
 from app.modules.system.schemas.field_management import (
     Activation,
     Build,
+    ConfirmDefaults,
     Freeze,
     ManifestDraft,
     ObjectDraft,
@@ -93,6 +94,26 @@ def create_management_router(context=regular_context):
         execute=Depends(context),
     ):
         return await response(execute, "catalog", {"cursor": cursor, "limit": limit})
+
+    @router.get("/defaults/preview")
+    async def preview_defaults(
+        cursor: str = "0",
+        limit: int = Query(default=10, ge=1, le=25),
+        stamp: str | None = Query(default=None, pattern="^[0-9a-f]{64}$"),
+        review: str | None = Query(default=None, max_length=280),
+        execute=Depends(context),
+    ):
+        return await response(
+            execute,
+            "defaults-preview",
+            {"cursor": cursor, "limit": limit, "stamp": stamp, "review": review},
+        )
+
+    @router.post("/defaults/confirm", openapi_extra=request_contract(ConfirmDefaults))
+    async def confirm_defaults(request: Request, execute=Depends(context)):
+        return await response(
+            execute, "defaults-confirm", await bounded_body(request, 4096)
+        )
 
     @router.get("/roles")
     async def roles(

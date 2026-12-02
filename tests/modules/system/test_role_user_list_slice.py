@@ -324,12 +324,24 @@ async def role_editor(client, plain, tid, role, catalog, monkeypatch):
     return admin, activate_saved, mutation, base, obj, headers
 
 
+async def use_upgraded_tenant(plain, tid):
+    """Exercise the existing signed-policy contract across an in-place upgrade."""
+    async with plain() as db:
+        await db.execute(
+            update(Tenant)
+            .where(Tenant.tenant_id == tid)
+            .values(function_field_defaults=False)
+        )
+        await db.commit()
+
+
 async def test_role_configuration_to_paginated_users(
     tenant_id, parameters, parameter_http, monkeypatch, record_property
 ):
     client, plain = parameter_http
     tid, role = tenant_id, 201 + tenant_id
     catalog = production_catalog()
+    await use_upgraded_tenant(plain, tid)
     fresh = await client.get("/user/list")
     assert fresh.status_code == 200, fresh.text
     assert all(
@@ -574,6 +586,7 @@ async def test_role_configuration_to_user_writes(
 ):
     client, plain = parameter_http
     tid, role = tenant_id, 201 + tenant_id
+    await use_upgraded_tenant(plain, tid)
     catalog = production_catalog()
     await activate_relations(parameters, monkeypatch, tenant_id=tid, catalog=catalog)
     admin, activate, mutation, _, obj, _ = await role_editor(

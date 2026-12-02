@@ -76,7 +76,7 @@ def read_qualification(path, *, catalog, build_sha):
     require(
         type(doc["schema_version"]) is int
         and doc["schema_version"] == 2
-        and doc["database_revision"] == "e020ac100001"
+        and doc["database_revision"] == "e020ac100003"
     )
     require(type(doc["objects"]) is list and doc["objects"] == sorted(catalog.objects))
     require(

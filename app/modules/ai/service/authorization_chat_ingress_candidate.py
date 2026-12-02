@@ -313,6 +313,9 @@ class ChatIngressCandidate:
             {
                 "conversation_id": conversation_id,
                 "role": "user",
+                "authored_text": all(
+                    part.get("type") == "text" for part in parts or ()
+                ),
                 "field_authority": with_sources(
                     await mint_source(
                         db,

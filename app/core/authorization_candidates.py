@@ -2033,6 +2033,21 @@ _MANAGEMENT_OWNER = (
 )
 CANDIDATES += (
     Candidate(
+        "field_management.enable_tenant_defaults",
+        _GENERIC_TX + ".enable_tenant_defaults",
+        (),
+        _MANAGEMENT_OWNER,
+        "proof_writer",
+        "S",
+        "current tenant; reviewed default switch under the tenant row lock",
+        ("X",),
+        _GENERIC_POLICY + ".plan",
+        _GENERIC_POLICY + ".apply",
+        "policy-proof",
+        _GENERIC_TX + ".generic_epoch",
+        True,
+    ),
+    Candidate(
         "field_management.owner",
         _MANAGEMENT_OWNER,
         (

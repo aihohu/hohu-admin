@@ -1206,6 +1206,22 @@ INGRESS_BINDINGS = (
     ),
     (
         ("POST",),
+        "/system/field-policy/defaults/confirm",
+        "APIRoute",
+        "app.modules.system.api.field_management.create_management_router.<locals>.confirm_defaults",
+        "field-management",
+        "always",
+    ),
+    (
+        ("GET",),
+        "/system/field-policy/defaults/preview",
+        "APIRoute",
+        "app.modules.system.api.field_management.create_management_router.<locals>.preview_defaults",
+        "field-management",
+        "always",
+    ),
+    (
+        ("POST",),
         "/system/field-policy/freeze",
         "APIRoute",
         "app.modules.system.api.field_management.create_management_router.<locals>.freeze",

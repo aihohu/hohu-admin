@@ -24,6 +24,7 @@ from app.modules.system.field_policy.documents import catalog_digest
 from app.modules.system.field_policy.ordinary_catalog import production_catalog
 from app.modules.system.field_policy.user_fields import CATALOG_REVISION, USER_FIELDS
 from app.modules.system.models.field_policy import FieldPolicyHead
+from app.modules.system.models.tenant import Tenant
 from app.modules.system.models.user_field_policy import (
     UserFieldPolicyGlobalGuard,
     UserFieldPolicyState,
@@ -36,23 +37,28 @@ from app.modules.system.service.user_field_watermark import read_field_watermark
 
 
 async def generic_stamp(db, tx, *, tenant):
-    head = await db.scalar(
-        select(FieldPolicyHead)
-        .where(FieldPolicyHead.tenant_id == tenant.tenant_id)
-        .execution_options(populate_existing=True)
-    )
-    if head is None:
+    state = (
+        await db.execute(
+            select(
+                FieldPolicyHead.active_manifest_digest, Tenant.function_field_defaults
+            )
+            .join(Tenant, Tenant.tenant_id == FieldPolicyHead.tenant_id)
+            .where(FieldPolicyHead.tenant_id == tenant.tenant_id)
+        )
+    ).one_or_none()
+    if state is None:
         return None
     catalog = production_catalog()
-    # This validates the complete active manifest. An empty role filter checks
-    # integrity without inventing any field grant for the receipt itself.
-    await generic_field_policy_service.load_active(
+    # Verify the sealed manifest and object digest. Actual source domains
+    # separately authorize their fields, roles and record scopes.
+    await generic_field_policy_service.load_active_objects(
         db,
         tx,
         tenant_id=tenant.tenant_id,
         catalog=catalog,
-        object_id="ai.message",
+        object_ids={"ai.message"},
         role_ids=(),
+        stamp_only=state.function_field_defaults,
     )
     epoch = await db.scalar(
         select(UserFieldPolicyGlobalGuard.epoch).where(
@@ -69,7 +75,7 @@ async def generic_stamp(db, tx, *, tenant):
         actor_id=tenant.actor_user_id,
         global_epoch=epoch,
         tenant_epoch=tenant_epoch,
-        active_digest=head.active_manifest_digest,
+        active_digest=state.active_manifest_digest,
         build=settings.RELEASE_BUILD_SHA or "development",
     )
 

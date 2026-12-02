@@ -15,6 +15,14 @@ from app.core.field_policy import (
 )
 from app.modules.system.field_policy.transfer_catalog import READ, transfer_catalog
 
+CHAT_DEFAULT_OBJECTS = {
+    "delivery.agent-list": "ai.agent",
+    "delivery.conversation-list": "ai.conversation",
+    "delivery.conversation-write": "ai.conversation",
+    "delivery.message-create": "ai.message",
+    "delivery.message-read": "ai.message",
+}
+
 DELIVERY_CATALOG_REVISION = "system-fields/8-publication"
 CREATE = Access("create", "management.create")
 UPDATE = Access("update", "management.update")

@@ -28,13 +28,24 @@ from app.core.field_policy.contracts import (
 from app.core.field_policy.sources import SourceRef
 from app.modules.auth.permission_collect import collect_user_buttons
 from app.modules.auth.service import AccessClaims
+from app.modules.system.field_policy.department_defaults import (
+    DEPT,
+    cap_contact,
+    role_functions,
+)
 from app.modules.system.field_policy.generic_compat import convert_legacy_grants
 from app.modules.system.field_policy.list_admission import FieldRoles
 from app.modules.system.field_policy.ordinary_catalog import (
     production_catalog as relation_catalog,
 )
 from app.modules.system.field_policy.relation_catalog import READ
-from app.modules.system.field_policy.user_list_policy import DEFAULT, selected_grants
+from app.modules.system.field_policy.user_list_policy import (
+    DEFAULT,
+    selected_grants,
+    user_list_roles,
+    with_contact_defaults,
+)
+from app.modules.system.models.tenant import Tenant
 from app.modules.system.models.user_field_policy import UserFieldPolicyState
 from app.modules.system.service.authorization_read_budget import (
     authorization_read_phase,
@@ -408,6 +419,12 @@ async def _build_context(
             object_ids=objects,
             role_ids=ids,
             list_defaults=action == "user.list-read",
+            department_roles=role_functions(roles)
+            if DEPT in objects and action != "user.list-read"
+            else None,
+            read_default_roles=user_list_roles(roles)
+            if action in {"ai.tool.user.list", "ai.tool.user.lookup"}
+            else (),
             reuse_list_snapshot=action == "user.list-read",
         )
         if grants is None:
@@ -428,6 +445,20 @@ async def _build_context(
                 if ref.object_id in objects - {"system.user"}
                 for a in f.accesses
             )
+            if DEPT in objects and await db.scalar(
+                select(Tenant.department_contact_defaults).where(
+                    Tenant.tenant_id == tenant.tenant_id
+                )
+            ):
+                grants = tuple(
+                    cap_contact(g)
+                    for g in grants
+                    if not (
+                        g.ref.object_id == DEPT
+                        and g.ref.field_id in {"phone", "email"}
+                        and g.access.operation in {"create", "update"}
+                    )
+                )
             if "system.user" in objects:
                 legacy = await active_policy_grants(
                     db, tx, tenant_id=tenant.tenant_id, role_ids=ids
@@ -447,11 +478,20 @@ async def _build_context(
                     )
                 )
                 if legacy is None and action == "user.list-read":
+                    default_policy = (
+                        with_contact_defaults(DEFAULT)
+                        if await db.scalar(
+                            select(Tenant.function_field_defaults).where(
+                                Tenant.tenant_id == tenant.tenant_id
+                            )
+                        )
+                        else DEFAULT
+                    )
                     grants += tuple(
                         g
                         for rid in ids
                         if rid not in super_roles
-                        for g in selected_grants(tenant.tenant_id, rid, DEFAULT)
+                        for g in selected_grants(tenant.tenant_id, rid, default_policy)
                         if g.access.purpose in {"management.read", "management.query"}
                     )
     with authorization_read_phase(db, "scope"):

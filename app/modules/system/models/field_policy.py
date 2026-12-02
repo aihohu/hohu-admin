@@ -229,7 +229,7 @@ class FieldPolicyRevision(_Created, Base):
             name="ck_gfp_revision_identity",
         ),
         CheckConstraint(
-            "CASE WHEN jsonb_typeof(rules) = 'array' THEN jsonb_array_length(rules) <= CASE WHEN object_id = 'system.user' THEN 512 ELSE 2048 END WHEN object_id = 'system.user' AND jsonb_typeof(rules->'rules') = 'array' THEN jsonb_array_length(rules->'rules') <= 512 AND jsonb_typeof(rules->'list_policy') IS NOT DISTINCT FROM 'object' ELSE false END AND octet_length(rules::text) <= 524288",
+            "CASE WHEN jsonb_typeof(rules) = 'array' THEN jsonb_array_length(rules) <= CASE WHEN object_id = 'system.user' THEN 512 ELSE 2048 END WHEN object_id = 'system.user' AND jsonb_typeof(rules->'rules') = 'array' THEN jsonb_array_length(rules->'rules') <= 512 AND jsonb_typeof(rules->'list_policy') IS NOT DISTINCT FROM 'object' WHEN object_id = 'system.dept' AND jsonb_typeof(rules->'rules') = 'array' THEN (rules - 'rules') = jsonb_build_object('department_defaults', true) AND jsonb_array_length(rules->'rules') <= 6 ELSE false END AND octet_length(rules::text) <= 524288",
             name="ck_gfp_revision_budget",
         ),
         CheckConstraint(

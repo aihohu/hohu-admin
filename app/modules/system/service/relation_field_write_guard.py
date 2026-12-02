@@ -20,6 +20,11 @@ from app.core.field_policy import (
 )
 from app.core.field_policy.contracts import denied
 from app.modules.auth.permission_collect import collect_user_buttons
+from app.modules.system.field_policy.department_defaults import (
+    CONTACT_MASKS,
+    DEPT,
+    role_functions,
+)
 from app.modules.system.field_policy.generic_compat import convert_legacy_grants
 from app.modules.system.field_policy.list_admission import user_write_roles
 from app.modules.system.field_policy.ordinary_catalog import (
@@ -29,6 +34,7 @@ from app.modules.system.field_policy.relation_catalog import CREATE, EXACT, READ
 from app.modules.system.field_policy.user_list_policy import USES
 from app.modules.system.field_policy.write_plan import user_write_footprint
 from app.modules.system.models.field_policy import FieldPolicyHead
+from app.modules.system.models.tenant import Tenant
 from app.modules.system.models.user import User
 from app.modules.system.models.user_field_policy import UserFieldPolicyState
 from app.modules.system.service.generic_field_policy_service import (
@@ -166,6 +172,20 @@ async def load_relation_write_context(
             in (objects if legacy is None else objects - {"system.user"})
             for a in field.accesses
         )
+        if DEPT in objects and await db.scalar(
+            select(Tenant.department_contact_defaults).where(
+                Tenant.tenant_id == tenant.tenant_id
+            )
+        ):
+            grants = tuple(
+                g
+                for g in grants
+                if not (
+                    g.ref.object_id == DEPT
+                    and g.ref.field_id in CONTACT_MASKS
+                    and g.access.operation in {"create", "update"}
+                )
+            )
     else:
         for obj in sorted(objects):
             grants += await generic_field_policy_service.load_active(
@@ -176,6 +196,7 @@ async def load_relation_write_context(
                 object_id=obj,
                 role_ids=tuple(str(r.role_id) for r in roles),
                 list_defaults=user_action is not None,
+                department_roles=role_functions(roles) if obj == DEPT else None,
             )
     permissions = frozenset(collect_user_buttons(actor))
     if any(r.role_code == "R_SUPER" for r in roles):
@@ -316,6 +337,17 @@ async def validate_relation_system_fields(
         user_action=operation if operation in {"user.create", "user.update"} else None,
     )
     if context is None:
+        if (
+            obj == DEPT
+            and operation in {"dept.create", "dept.update"}
+            and CONTACT_MASKS.keys() & payload.model_fields_set
+            and await db.scalar(
+                select(Tenant.department_contact_defaults).where(
+                    Tenant.tenant_id == tenant.tenant_id
+                )
+            )
+        ):
+            raise denied()
         return
     if operation.endswith("delete"):
         return context
@@ -331,6 +363,13 @@ async def validate_relation_system_fields(
     elif operation in {"role.create", "role.update", "dept.create", "dept.update"}:
         access = CREATE if operation.endswith("create") else UPDATE
         values = payload.model_dump(exclude_unset=access == UPDATE)
+        if operation == "dept.create" and await db.scalar(
+            select(Tenant.department_contact_defaults).where(
+                Tenant.tenant_id == tenant.tenant_id
+            )
+        ):
+            for name in CONTACT_MASKS.keys() - payload.model_fields_set:
+                values.pop(name, None)
         ordinary = {
             f.field_id
             for f in relation_catalog().objects[obj].fields

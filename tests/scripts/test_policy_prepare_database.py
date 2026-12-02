@@ -55,6 +55,12 @@ async def test_live_preparation_keeps_normal_admission_closed(
 
     def validate_ingress(application):
         original_ingress(application)
+        preview = [
+            route.methods
+            for route in application.routes
+            if route.path == "/system/field-policy/defaults/preview"
+        ]
+        assert preview == [{"GET"}]
         validated_surfaces.append(len(application.routes))
 
     monkeypatch.setattr(
@@ -281,7 +287,7 @@ async def test_live_preparation_keeps_normal_admission_closed(
             try:
                 await client
                 result = await server
-                assert validated_surfaces == [19]
+                assert validated_surfaces == [21]
             finally:
                 for task in (client, server):
                     if not task.done():

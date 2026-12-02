@@ -15,22 +15,32 @@ from app.core.field_policy.documents import (
 )
 from app.db.base import role_menus
 from app.modules.auth.permission_collect import collect_user_permission_codes
+from app.modules.system.field_policy.department_defaults import (
+    CONTACT_MASKS,
+    DEPT,
+    cap_contact,
+    department_grants,
+)
 from app.modules.system.field_policy.management_preview import (
     issue_preview,
     verify_preview,
 )
 from app.modules.system.field_policy.user_list_policy import (
+    CONTACTS,
     DEFAULT,
     editor_defaults,
     load_policy_rules,
+    with_contact_defaults,
 )
 from app.modules.system.models.menu import Menu
 from app.modules.system.models.role import Role
+from app.modules.system.models.tenant import Tenant
 from app.modules.system.models.user_field_policy import (
     UserFieldPolicyGlobalGuard,
     UserFieldPolicyState,
 )
 from app.modules.system.schemas.field_management import parse_management
+from app.modules.system.service.defaults_preview import defaults_preview
 from app.modules.system.service.generic_field_policy_service import (
     generic_field_policy_service as policies,
 )
@@ -60,7 +70,7 @@ def wire(value, name=""):
     return value
 
 
-def field_metadata(field):
+def field_metadata(field, *, masked_only=False):
     result = primitive(field)
     result["bulk_eligible"] = not field.structural and field.field_id not in {
         "password",
@@ -86,7 +96,7 @@ def field_metadata(field):
             if access.operation in {"read", "export"}:
                 if field.mask_id and field.read_cap in {"masked", "plain"}:
                     levels.append("masked")
-                if field.read_cap == "plain":
+                if field.read_cap == "plain" and not masked_only:
                     levels.append("plain")
             else:
                 levels.append("allow")
@@ -96,14 +106,18 @@ def field_metadata(field):
     return result
 
 
-async def snapshot(db, tx, tenant, catalog):
+async def snapshot(db, tx, tenant, catalog, *, include_bindings=True):
     tx.assert_barrier(tenant.tenant_id)
     await policies._catalog(db, catalog)
     head = dict(await policies._head(db, tenant.tenant_id))
     objects = [
         dict(row) for row in await policies._objects(db, tenant.tenant_id, catalog)
     ]
-    bindings = await policies._bindings(db, tenant.tenant_id, catalog)
+    bindings = (
+        await policies._bindings(db, tenant.tenant_id, catalog)
+        if include_bindings
+        else ()
+    )
     g_epoch = await db.scalar(
         select(UserFieldPolicyGlobalGuard.epoch).where(
             UserFieldPolicyGlobalGuard.guard_id == 1
@@ -148,7 +162,9 @@ async def managed_role(db, tenant, role_id, context=None):
     return dict(row)
 
 
-def canonical_draft(catalog, tenant, role_id, object_id, payload):
+def canonical_draft(
+    catalog, tenant, role_id, object_id, payload, *, contact_defaults=False
+):
     # Editing order is not persistence order. Duplicate keys still fail load_rules.
     ordered = sorted(
         payload["rules"],
@@ -175,6 +191,20 @@ def canonical_draft(catalog, tenant, role_id, object_id, payload):
     )
 
     policy = payload.get("list_policy")
+    if payload.get("department_defaults"):
+        if not contact_defaults or object_id != DEPT or policy is not None:
+            raise BusinessException(
+                422, "当前对象不支持部门默认规则", error_code="FIELD_POLICY_INVALID"
+            )
+        document = {"department_defaults": True, "rules": rules}
+        load_policy_rules(
+            catalog,
+            document,
+            tenant_id=tenant.tenant_id,
+            role_id=role_id,
+            object_id=object_id,
+        )
+        return document
     if policy is None:
         return rules
     policy = {k: v for k, v in policy.items() if v is not None}
@@ -191,6 +221,8 @@ def canonical_draft(catalog, tenant, role_id, object_id, payload):
             for p, names in policy["sensitive"].items()
             if names is not None
         }
+    if contact_defaults:
+        policy = with_contact_defaults(policy)
     document = {"list_policy": policy, "rules": rules}
     load_policy_rules(
         catalog,
@@ -325,6 +357,9 @@ async def user_list_editor(
                 details["copy_fields"][purpose] = []
     return {
         "list_policy": list_policy,
+        "default_masked_read": sorted(CONTACTS)
+        if head["function_field_defaults"]
+        else [],
         "list_menu_ids": action_menus["read"],
         "action_menu_ids": action_menus,
         "list_action_granted": allowed["read"],
@@ -350,7 +385,7 @@ async def prepare_management(
     payload = parse_management(operation, payload)
     canonical(payload, 524288)
     context = None
-    if operation in {"roles", "object", "preview", "publish"}:
+    if operation in {"roles", "object", "preview", "publish", "defaults-preview"}:
         from app.modules.system.service.relation_read_context import (  # noqa: PLC0415
             load_relation_read_context,
         )
@@ -385,8 +420,32 @@ async def prepare_management(
             )
         if "rules" in payload:
             payload["rules"] = canonical_draft(
-                catalog, tenant, role_id, object_id, payload
+                catalog,
+                tenant,
+                role_id,
+                object_id,
+                payload,
+                contact_defaults=object_id in {"system.user", DEPT}
+                and await db.scalar(
+                    select(
+                        Tenant.department_contact_defaults
+                        if object_id == DEPT
+                        else Tenant.function_field_defaults
+                    ).where(Tenant.tenant_id == tenant.tenant_id)
+                ),
             )
+    if operation == "defaults-confirm":
+        command = {
+            "action": "migrate",
+            "request_id": payload["request_id"],
+            "reason": payload["reason"],
+            "stamp": payload["stamp"],
+            "review": payload["review"],
+            "actor_version": actor.auth_version,
+            "expected_version": int(payload["expected_version"]),
+            "expected_epoch": int(payload["expected_epoch"]),
+        }
+        return None, command
     command = None
     if operation in {"publish", "build", "freeze"}:
         command = mutation_command(operation, payload, role_id, object_id)
@@ -399,7 +458,9 @@ async def prepare_management(
         )
         if prior is not None:
             return wire(prior), None
-    head, objects, bindings, g_epoch, b_epoch = await snapshot(db, tx, tenant, catalog)
+    head, objects, bindings, g_epoch, b_epoch = await snapshot(
+        db, tx, tenant, catalog, include_bindings=operation != "defaults-preview"
+    )
     if operation in {"ready", "activate"}:
         if (
             type(manifest_id) is not int
@@ -450,11 +511,38 @@ async def prepare_management(
         "ready_until": head["ready_until"],
         "tenant_id": tenant.tenant_id,
         "capabilities": capabilities,
+        "function_field_defaults": head["function_field_defaults"],
+        "department_contact_defaults": head["department_contact_defaults"],
     }
+    if operation == "defaults-preview":
+        result = await defaults_preview(
+            db,
+            tenant,
+            catalog,
+            head,
+            objects,
+            g_epoch,
+            b_epoch,
+            context,
+            payload,
+            actor.auth_version,
+        )
+        return wire(common | result), None
     if operation == "catalog":
         start, size = int(payload["cursor"]), payload["limit"]
         values = [
-            primitive(obj) | {"fields": [field_metadata(f) for f in obj.fields]}
+            primitive(obj)
+            | {
+                "fields": [
+                    field_metadata(
+                        f,
+                        masked_only=head["department_contact_defaults"]
+                        and obj.object_id == DEPT
+                        and f.field_id in CONTACT_MASKS,
+                    )
+                    for f in obj.fields
+                ]
+            }
             for obj in catalog.objects.values()
             if obj.domain_kind == "tenant"
         ]
@@ -521,6 +609,49 @@ async def prepare_management(
         None,
     )
     rules = binding["rules"] if binding and binding["archived_at"] is None else []
+    dept_follow = False
+    if object_id == DEPT and head["department_contact_defaults"]:
+        if binding and binding["archived_at"] is None:
+            dept_follow = isinstance(rules, dict)
+            grants = tuple(
+                cap_contact(g)
+                for g in load_policy_rules(
+                    catalog,
+                    rules,
+                    tenant_id=tenant.tenant_id,
+                    role_id=role_id,
+                    object_id=DEPT,
+                )
+            )
+        else:
+            dept_follow = True
+            grants = tuple(
+                g
+                for g in department_grants(
+                    catalog, tenant.tenant_id, str(role_id), True, ()
+                )
+                if g.ref.field_id in CONTACT_MASKS
+            )
+        rules = rules_document(
+            catalog, grants, tenant_id=tenant.tenant_id, role_id=role_id, object_id=DEPT
+        )
+        proposed = payload.get("rules", ())
+        if operation in {"preview", "publish"} and dept_follow != payload.get(
+            "department_defaults", False
+        ):
+            raise BusinessException(
+                409, "请重载部门字段配置", error_code="FIELD_POLICY_PROTOCOL_REQUIRED"
+            )
+        if any(
+            r["field_id"] in CONTACT_MASKS
+            and r["access"]["operation"] == "read"
+            and r["effect"] == "allow"
+            and r["level"] != "masked"
+            for r in (proposed["rules"] if isinstance(proposed, dict) else proposed)
+        ):
+            raise BusinessException(
+                422, "部门联系方式仅支持掩码读取", error_code="FIELD_POLICY_INVALID"
+            )
     list_policy = rules.get("list_policy") if isinstance(rules, dict) else None
     if object_id == "system.user" and (
         not binding or binding["archived_at"] is not None
@@ -549,6 +680,7 @@ async def prepare_management(
             | {
                 "role": role,
                 "object_id": object_id,
+                **({"department_defaults": True} if dept_follow else {}),
                 "binding_version": binding["binding_version"] if binding else 0,
                 "revision_id": binding["revision_id"] if binding else None,
                 "rules": rules["rules"] if isinstance(rules, dict) else rules,
@@ -659,7 +791,9 @@ async def prepare_management(
             "change_count": count,
             **(
                 {"list_mode": payload["rules"]["list_policy"]["mode"]}
-                if operation == "preview" and isinstance(payload["rules"], dict)
+                if operation == "preview"
+                and isinstance(payload["rules"], dict)
+                and "list_policy" in payload["rules"]
                 else {}
             ),
             "sample_truncated": truncated,

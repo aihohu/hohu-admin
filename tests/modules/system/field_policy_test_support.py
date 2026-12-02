@@ -43,6 +43,10 @@ def _install(connection, *, active=False) -> None:
             runpy.run_path(
                 str(_MIGRATION.with_name("e020ac100001_user_list_policy.py"))
             )["upgrade"]()
+            department = runpy.run_path(
+                str(_MIGRATION.with_name("e020ac100003_department_defaults.py"))
+            )
+            department["constraint"](department["NEW"])
 
 
 @asynccontextmanager

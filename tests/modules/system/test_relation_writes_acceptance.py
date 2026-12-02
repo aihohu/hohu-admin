@@ -3,7 +3,7 @@
 import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import event, insert
+from sqlalchemy import event, insert, update
 
 from app.core.config import settings
 from app.core.exceptions import BusinessException
@@ -15,6 +15,7 @@ from app.modules.system.field_policy.relation_catalog import READ
 from app.modules.system.models.dept import Dept
 from app.modules.system.models.menu import Menu
 from app.modules.system.models.role import Role
+from app.modules.system.models.tenant import Tenant
 from app.modules.system.models.user import User
 from app.modules.system.schemas.dept import DeptCreate, DeptUpdate
 from app.modules.system.schemas.role import RoleUpdate
@@ -149,13 +150,24 @@ async def test_supplied_null_or_same_value_still_needs_update(
         await db.rollback()
 
 
+@pytest.mark.parametrize(
+    ("contact_defaults", "field"),
+    [(False, "phone"), (True, "order_num")],
+    ids=["legacy-contact", "default-order"],
+)
 async def test_default_dept_field_cannot_be_omitted_to_bypass_grant(
-    system_sessions, monkeypatch
+    system_sessions, monkeypatch, contact_defaults, field
 ):
-    factory, _ = system_sessions
+    factory, plain = system_sessions
     await activate_relations(
-        system_sessions, monkeypatch, missing=(("system.dept", "phone", "create"),)
+        system_sessions, monkeypatch, missing=(("system.dept", field, "create"),)
     )
+    async with plain.begin() as db:
+        await db.execute(
+            update(Tenant)
+            .where(Tenant.tenant_id == TENANT.tenant_id)
+            .values(department_contact_defaults=contact_defaults)
+        )
     async with factory() as db:
         with pytest.raises(BusinessException) as error:
             await run(db, "dept.create", DeptCreate(dept_name="team", status="1"))

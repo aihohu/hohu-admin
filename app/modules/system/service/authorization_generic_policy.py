@@ -8,6 +8,7 @@ from app.core.authorization_plan import ResourceKey
 from app.core.authorization_plan import ResourceKind as K
 from app.db.authorization_plan_session import _order_error
 from app.modules.system.models.field_policy import FieldPolicyObjectState as ObjectState
+from app.modules.system.models.tenant import Tenant
 from app.modules.system.models.user_field_policy import UserFieldPolicyGlobalGuard as G
 from app.modules.system.models.user_field_policy import UserFieldPolicyState as B
 
@@ -64,7 +65,15 @@ class GenericPolicyTransaction:
                 or self._aggregate_tenant is not None
                 or self._aggregate_global
                 or action
-                not in {"publish", "archive", "build", "ready", "activate", "freeze"}
+                not in {
+                    "publish",
+                    "archive",
+                    "build",
+                    "ready",
+                    "activate",
+                    "freeze",
+                    "migrate",
+                }
             ):
                 raise _order_error()
             self.assert_held(
@@ -122,6 +131,34 @@ class GenericPolicyTransaction:
             ):
                 raise _order_error()
         elif frame["audit"]:
+            raise _order_error()
+
+    async def enable_tenant_defaults(self, tid, head):
+        """Only the reviewed migration may enable these two tenant-local switches."""
+        self._check(locked=True)
+        self._require_exclusive_tenant(tid)
+        self.assert_held(ResourceKey(K.TENANT, None, tid))
+        frame = self._generic
+        if (
+            not frame
+            or frame["tenant_id"] != tid
+            or frame["action"] != "migrate"
+            or frame["epochs"] is not None
+        ):
+            raise _order_error()
+        await self._timeouts()
+        changed = await self._execute(
+            update(Tenant.__table__)
+            .where(
+                Tenant.tenant_id == tid,
+                Tenant.function_field_defaults == head["function_field_defaults"],
+                Tenant.department_contact_defaults
+                == head["department_contact_defaults"],
+            )
+            .values(function_field_defaults=True, department_contact_defaults=True)
+            .returning(Tenant.tenant_id)
+        )
+        if changed.scalar_one_or_none() != tid:
             raise _order_error()
 
     async def generic_epoch(self, *, expected_epoch, user_mirror=None):
