@@ -330,9 +330,127 @@ async def use_upgraded_tenant(plain, tid):
         await db.execute(
             update(Tenant)
             .where(Tenant.tenant_id == tid)
-            .values(function_field_defaults=False)
+            .values(function_field_defaults=False, role_field_save_enabled=False)
         )
         await db.commit()
+
+
+async def test_role_editor_declared_uses_only(
+    tenant_id, parameters, parameter_http, monkeypatch, subtests
+):
+    client, plain = parameter_http
+    tid, role = tenant_id, 201 + tenant_id
+    if tid == 0:
+        await use_upgraded_tenant(plain, tid)
+        async with plain() as db, db.begin():
+            await db.execute(
+                update(Tenant)
+                .where(Tenant.tenant_id == tid)
+                .values(department_contact_defaults=False)
+            )
+    catalog = production_catalog()
+    await activate_relations(parameters, monkeypatch, tenant_id=tid, catalog=catalog)
+    admin, activate, mutation, base, obj, headers = await role_editor(
+        client, plain, tid, role, catalog, monkeypatch
+    )
+    objects = {o["objectId"]: o for o in (await admin("/catalog"))["objects"]}
+    for oid in ("system.user", "system.dept", "system.data_scope_demo"):
+        path = f"/roles/{role}/objects/{oid}"
+        doc = await admin(path)
+        fields = objects[oid]["fields"]
+        with subtests.test(catalog=oid):
+            if oid == "system.dept":
+                assert {f["fieldId"] for f in fields} == {"phone", "email"}
+                assert set(doc["ruleFields"]) == {"read", "create", "update"}
+            else:
+                assert {f["fieldId"] for f in fields} == {
+                    item["fieldId"] for item in doc["listAccesses"]
+                }
+                for f in fields:
+                    assert f["accesses"] == [c["access"] for c in f["choices"]]
+                    assert f["accesses"] == [
+                        a
+                        for a in f["accesses"]
+                        if {"fieldId": f["fieldId"], "access": a} in doc["listAccesses"]
+                    ]
+        if oid == "system.data_scope_demo":
+            continue
+        owned = [(a["fieldId"], a["access"]) for a in doc.get("listAccesses", [])]
+        editable = [
+            r
+            for r in doc["rules"]
+            if (r["fieldId"], r["access"]) in owned
+            or (oid == "system.dept" and r["fieldId"] in {"phone", "email"})
+        ]
+        protected = [r for r in doc["rules"] if r not in editable]
+        if oid == "system.user":
+            personal = next(
+                r for r in protected if r["access"]["purpose"] == "own-account"
+            )
+        assert protected and editable
+        target = next(
+            r
+            for r in editable
+            if r["fieldId"] in {"nickname", "phone"}
+            and r["access"]["purpose"] == "management.read"
+        )
+        payload = {
+            "catalogDigest": doc["catalogDigest"],
+            "expectedVersion": doc["headVersion"],
+            "expectedBindingVersion": doc["bindingVersion"],
+            "rules": [r for r in editable if r != target],
+        }
+        signed = await admin(path + "/preview", payload)
+        with subtests.test(preview=oid):
+            assert signed["changeCount"] == 1
+            assert signed["diff"][0]["before"] == target
+        save = payload | mutation() | {"previewDigest": signed["previewDigest"]}
+        for suffix, body in (("/preview", payload), ("/revisions", save)):
+            for rule in protected:
+                if rule["access"]["purpose"] not in {
+                    "own-account",
+                    "management.relations",
+                    "management.query",
+                    "management.read",
+                }:
+                    continue
+                if rule["fieldId"] not in {"nickname", "roles", "dept_name"}:
+                    continue
+                with subtests.test(
+                    endpoint=suffix, field=rule["fieldId"], access=rule["access"]
+                ):
+                    changed = rule | {"effect": "deny"}
+                    response = await client.post(
+                        base + path + suffix,
+                        headers=headers,
+                        json=body | {"rules": [*payload["rules"], changed]},
+                    )
+                    assert response.status_code == 422, response.text
+                    assert response.json()["errorCode"] == "FIELD_POLICY_INVALID"
+        receipt = await admin(path + "/revisions", save)
+        assert await admin(path + "/revisions", save) == receipt
+        if not doc["saveEffective"]:
+            await activate()
+        with subtests.test(reopened=oid):
+            assert (await admin(path))["rules"] == [
+                r for r in doc["rules"] if r != target
+            ]
+
+    # No binding exists for the manager. Even a valid personal grant is out of scope.
+    empty_path = f"/roles/{2001 + tid}/objects/system.user"
+    empty = await admin(empty_path)
+    denied = await client.post(
+        base + empty_path + "/preview",
+        headers=headers,
+        json={
+            "catalogDigest": empty["catalogDigest"],
+            "expectedVersion": empty["headVersion"],
+            "expectedBindingVersion": empty["bindingVersion"],
+            "listPolicy": empty["listPolicy"],
+            "rules": [personal],
+        },
+    )
+    assert denied.status_code == 422
 
 
 async def test_role_configuration_to_paginated_users(

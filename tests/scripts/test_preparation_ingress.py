@@ -35,6 +35,9 @@ async def test_preparation_known_complete_surface_starts(assets_present):
     assets = PreparationAssets.__new__(PreparationAssets)
     assets.files = {}
     application = create_app(SimpleNamespace(), assets if assets_present else None)
+    assert "/system/field-policy/roles/{role_id}/permissions" not in {
+        route.path for route in application.routes
+    }
     assert len(application.routes) == (21 if assets_present else 19)
     async with application.router.lifespan_context(application):
         pass

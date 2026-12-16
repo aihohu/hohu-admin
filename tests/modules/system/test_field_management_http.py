@@ -41,7 +41,11 @@ async def test_management_route_dispatch(suffix, method, payload, operation):
     assert executor.call_args.kwargs["operation"] == operation
 
 
-async def test_stream_limit_does_not_call_owner():
+@pytest.mark.parametrize(
+    "path,maximum",
+    [("/manifests", 524288), ("/roles/201/permissions", 4 * 1024 * 1024)],
+)
+async def test_stream_limit_does_not_call_owner(path, maximum):
     executor = AsyncMock()
     app = FastAPI()
     app.include_router(create_management_router(lambda: executor))
@@ -49,7 +53,7 @@ async def test_stream_limit_does_not_call_owner():
         transport=ASGITransport(app=app), base_url="http://test"
     ) as client:
         with pytest.raises(BusinessException) as error:
-            await client.post("/manifests", content=b" " * 524289)
+            await client.post(path, content=b" " * (maximum + 1))
     assert error.value.code == 413
     executor.assert_not_called()
 

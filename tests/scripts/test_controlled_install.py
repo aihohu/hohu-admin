@@ -11,11 +11,31 @@ import pytest
 from app.core.exceptions import BusinessException
 from tools.ops import controlled_install as install
 
+SUPPORTED = (
+    "d01010100101",
+    "e0204a000001",
+    "e020f1200001",
+    "e020f2a00001",
+    "e020f2b00001",
+    "e020f2c00001",
+    "e020f3a00001",
+    "e020f3b00001",
+    "e020ac100003",
+    "e020ac100006",
+)
+COMPACTED = (
+    "e0202a000001",
+    "e0203b000001",
+    "e0203c000001",
+    "e020ac100001",
+    "e020ac100002",
+    "e020ac100004",
+    "e020ac100005",
+)
 
-@pytest.mark.parametrize("revision", ["e020f2a00001", "e020f2b00001", "e020f3a00001"])
-async def test_upgrade_accepts_each_immediately_preceding_field_slice(
-    monkeypatch, revision
-):
+
+@pytest.mark.parametrize("revision", SUPPORTED + COMPACTED)
+async def test_upgrade_only_accepts_retained_release_boundaries(monkeypatch, revision):
     state = {"revision": revision, "migrated": False}
 
     class Connection:
@@ -48,8 +68,13 @@ async def test_upgrade_accepts_each_immediately_preceding_field_slice(
         engine=SimpleNamespace(url=SimpleNamespace(username="operator")),
         runtime_engine=SimpleNamespace(begin=begin),
     )
-    await install.migrate(guard, False)
-    assert state == {"revision": install.REVISION, "migrated": True}
+    if revision in COMPACTED:
+        with pytest.raises(BusinessException):
+            await install.migrate(guard, False)
+        assert state == {"revision": revision, "migrated": False}
+    else:
+        await install.migrate(guard, False)
+        assert state == {"revision": install.REVISION, "migrated": True}
 
 
 @pytest.fixture
@@ -117,7 +142,7 @@ async def test_prepare_keeps_admission_closed_and_records_success(
     if not bootstrap:
         assert events.index("stop") < events.index("migrate")
     assert (guard.directory / "stop.json").exists()
-    assert install.require_receipt(guard, bootstrap)["revision"] == "e020ac100003"
+    assert install.require_receipt(guard, bootstrap)["revision"] == "e020ac100006"
 
 
 @pytest.mark.parametrize("bootstrap", [True, False])

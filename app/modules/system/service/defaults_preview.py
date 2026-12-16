@@ -298,6 +298,8 @@ async def defaults_preview(
         result.append(
             {
                 **labels,
+                "gains_effective_save": not head["role_field_save_enabled"]
+                and "system:role:field-policy-edit" in codes[int(rid)],
                 "optional_contacts": [
                     name
                     for name in CONTACT_MASKS

@@ -47,7 +47,7 @@ def command(action, version, **extra):
     }
 
 
-async def ready(policies, monkeypatch):
+async def ready(policies, monkeypatch, *, object_id="sample.item"):
     monkeypatch.setattr(settings, "RELEASE_BUILD_SHA", "b" * 40)
     catalog = policies[2]
     # Synthetic test evidence exercises storage only, not an actual release qualification.
@@ -58,7 +58,7 @@ async def ready(policies, monkeypatch):
         "c" * 64,
         datetime.now(UTC) + timedelta(minutes=30),
     )
-    await run(policies, publish())
+    await run(policies, publish() | {"object_id": object_id})
     built = await run(policies, command("build", 2))
     marked = await run(
         policies,

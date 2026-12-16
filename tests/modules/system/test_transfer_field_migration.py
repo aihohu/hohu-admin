@@ -18,7 +18,7 @@ async def test_lineage_upgrade_keeps_historical_null_and_enforces_budget(
     lineage_index = next(
         index
         for index, migration in enumerate(revisions)
-        if migration.revision == "e0203b000001"
+        if migration.revision == "e0204a000001"
     )
     chain = revisions[: lineage_index + 1]
 

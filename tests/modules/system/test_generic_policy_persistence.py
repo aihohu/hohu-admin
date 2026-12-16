@@ -49,9 +49,9 @@ async def policies(generic_sessions):
     )
 
 
-async def seed_policy_object(generic_sessions, obj):
+async def seed_policy_object(generic_sessions, obj, *, actions=()):
     factory, plain = generic_sessions
-    catalog = Catalog((obj,), ())
+    catalog = Catalog((obj,), actions)
     action, adapter = catalog_parts(catalog)
     async with plain() as db:
         await db.execute(
@@ -69,7 +69,7 @@ async def seed_policy_object(generic_sessions, obj):
                 catalog_digest=catalog.digest,
                 object_id=obj.object_id,
                 domain_kind=obj.domain_kind,
-                schema_digest=digest(primitive(obj)),
+                schema_digest=digest(primitive(catalog.objects[obj.object_id])),
                 adapter_version=obj.scope_adapter,
             )
         )

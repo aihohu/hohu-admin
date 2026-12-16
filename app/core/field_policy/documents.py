@@ -56,7 +56,8 @@ def _record(value, cls):
 
 def _list(value, maximum):
     require(type(value) is list)
-    limit(len(value) <= maximum)
+    if maximum is not None:
+        limit(len(value) <= maximum)
     return value
 
 
@@ -80,7 +81,7 @@ def load_catalog(document, *, expected_digest):
     for obj in _list(document["objects"], 64):
         _record(obj, ObjectSpec)
         specs = []
-        for spec in _list(obj["fields"], 256):
+        for spec in _list(obj["fields"], None):
             _record(spec, FieldSpec)
             accesses = tuple(
                 Access(**_record(a, Access)) for a in _list(spec["accesses"], 64)
@@ -104,7 +105,7 @@ def load_catalog(document, *, expected_digest):
     for action in _list(document["actions"], 512):
         _record(action, ActionSpec)
         uses = []
-        for use in _list(action["uses"], 256):
+        for use in _list(action["uses"], None):
             _record(use, FieldUse)
             uses.append(
                 FieldUse(
@@ -113,7 +114,7 @@ def load_catalog(document, *, expected_digest):
                 )
             )
         caps = []
-        for cap in _list(action["read_caps"], 256):
+        for cap in _list(action["read_caps"], None):
             require(type(cap) is list and len(cap) == 2)
             caps.append((FieldRef(**_record(cap[0], FieldRef)), cap[1]))
         actions.append(

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from sqlalchemy import and_, false, or_, select, true
 
+from app.constants import SUPER_ADMIN_ROLE_CODE
 from app.core.field_policy import (
     FieldRef,
     FieldUse,
@@ -15,18 +16,21 @@ from app.core.field_policy import (
     resolve_fields,
     validate_write,
 )
-from app.core.field_policy.contracts import denied
+from app.core.field_policy.contracts import denied, require
 from app.core.rbac import is_super_admin
 from app.modules.auth.permission_collect import collect_user_buttons
+from app.modules.system.data_scope_demo.field_policy import POLICY as DEMO_POLICY
 from app.modules.system.field_policy.ordinary_catalog import (
     EXACT,
     READ,
     SURFACES,
     production_catalog,
 )
+from app.modules.system.models.data_scope_demo import DataScopeDemo
 from app.modules.system.models.dict_type import DictType
 from app.modules.system.models.field_policy import FieldPolicyHead
 from app.modules.system.models.user_field_policy import UserFieldPolicyState
+from app.modules.system.schemas.data_scope_demo import DataScopeDemoCreate
 from app.modules.system.service.generic_field_policy_admission import (
     require_legacy_field_policy,
 )
@@ -47,11 +51,21 @@ class OrdinaryContext:
     permissions: frozenset
     object_id: str
     action: str
+    action_roles: dict[str, frozenset[str]]
 
-    def record(self, values, key="scope"):
+    def eligible(self, operation=None):
+        action = (
+            self.action
+            if operation is None
+            else self.action.split(".")[0] + "." + operation
+        )
+        return self.action_roles[action]
+
+    def record(self, values, key="scope", *, operation=None):
         applicable = frozenset(
             role
             for role, scope in self.scopes.items()
+            if role in self.eligible(operation)
             if scope is None
             or scope.unbounded
             or (scope.include_self and values.get("create_by") == self.actor.user_id)
@@ -65,7 +79,14 @@ class OrdinaryContext:
             self.permissions,
         )
 
-    def scope_sql(self, table):
+    def scope_sql(self, table, operation=None):
+        ids = self.eligible(operation)
+        return {
+            rid: expr for rid, expr in self.role_predicates(table).items() if rid in ids
+        }
+
+    def role_predicates(self, table):
+        """Per-role facts, including deny-only roles. Never a row admission union."""
         return {
             role: true()
             if scope is None or scope.unbounded
@@ -117,7 +138,7 @@ class OrdinaryContext:
     def capabilities(self, record, operation, access):
         catalog = production_catalog()
         action = self.action.split(".")[0] + "." + operation
-        if not set(catalog.actions[action].permission_codes) <= self.permissions:
+        if not record.role_ids or not record.role_ids <= self.eligible(operation):
             return []
         return [
             name
@@ -129,12 +150,16 @@ class OrdinaryContext:
 
 
 async def load_ordinary_context(
-    db, tx, *, tenant, actor_user_version, surface, operation
+    db, tx, *, tenant, actor_user_version, surface, operation, module=None
 ):
     tx.assert_session(db)
     tx.assert_barrier(tenant.tenant_id)
     catalog = production_catalog()
-    object_id = SURFACES[surface][0]
+    if module is not None:
+        require(module.surface == surface)
+        object_id = module.object_spec.object_id
+    else:
+        object_id = SURFACES[surface][0]
     action = f"{surface}.{operation}"
     actor = await load_current_user(
         db, tenant=tenant, actor_user_version=actor_user_version
@@ -147,7 +172,35 @@ async def load_ordinary_context(
         )
     if not required <= permissions:
         raise denied()
-    roles = [r for r in actor.roles if r.status == "1"]
+    # Only roles authorizing a particular operation may contribute its rows
+    # and field rules. A list response also advertises independent write hints.
+    roles = [
+        r for r in actor.roles if r.status == "1" and r.tenant_id == tenant.tenant_id
+    ]
+    codes = {
+        str(r.role_id): frozenset(m.permission for m in r.menus if m.permission)
+        for r in roles
+    }
+    actions = {action}
+    if operation == "list" and module is None:
+        actions.update((f"{surface}.create", f"{surface}.update"))
+    if operation == "export":
+        actions.add(f"{surface}.list")
+    action_roles = {
+        name: frozenset(
+            str(r.role_id)
+            for r in roles
+            if r.role_code == SUPER_ADMIN_ROLE_CODE
+            or codes[str(r.role_id)].issuperset(catalog.actions[name].permission_codes)
+        )
+        for name in actions
+    }
+    if not action_roles[action]:
+        raise denied()
+    relevant = frozenset().union(*action_roles.values())
+    dictionary = surface in {"dict-type", "dict-data"}
+    if not dictionary and module is None:
+        roles = [r for r in roles if str(r.role_id) in relevant]
     role_ids = tuple(str(r.role_id) for r in roles)
     head = await db.scalar(
         select(FieldPolicyHead.tenant_id).where(
@@ -155,6 +208,8 @@ async def load_ordinary_context(
         )
     )
     if head is None:
+        if module is not None:
+            raise failure()
         await require_legacy_field_policy(db)
         state = (
             await db.execute(
@@ -185,11 +240,18 @@ async def load_ordinary_context(
             object_id=object_id,
             role_ids=role_ids,
         )
+    if dictionary:
+        # Dictionaries have tenant-wide rows. Historical explicit denials
+        # apply on every row even when the denying role has no menu button.
+        blocked = {(g.ref, g.access) for g in grants if g.effect == "deny"}
+        grants = tuple(
+            g for g in grants if g.effect == "deny" or (g.ref, g.access) not in blocked
+        )
     scopes = {
         str(r.role_id): await resolve_data_scope_for_roles(
             db, user=actor, roles=[r], tenant=tenant
         )
-        if surface == "data-scope-demo"
+        if module is not None or surface == "data-scope-demo"
         else None
         for r in roles
     }
@@ -201,6 +263,27 @@ async def load_ordinary_context(
         permissions,
         object_id,
         action,
+        action_roles,
+    )
+
+
+def omittable_create_fields(surface):
+    """Only declared nullable fields without a request or storage default."""
+    if surface != DEMO_POLICY.surface:
+        return frozenset()
+
+    fields = DataScopeDemoCreate.model_fields
+    columns = DataScopeDemo.__table__.c
+    return frozenset(
+        f.field_id
+        for f in DEMO_POLICY.object_spec.fields
+        if f.nullable
+        and f.field_id in fields
+        and fields[f.field_id].default is None
+        and fields[f.field_id].default_factory is None
+        and columns[f.field_id].nullable
+        and columns[f.field_id].default is None
+        and columns[f.field_id].server_default is None
     )
 
 

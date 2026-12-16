@@ -7,6 +7,12 @@ from functools import lru_cache
 import casbin
 from sqlalchemy import and_, false, or_
 
+from app.core.exceptions import AuthorizationException
+from app.modules.system.field_policy.user.field_policy import (
+    OWNER_ACTIONS,
+    PERMISSION_CODES,
+)
+
 
 @dataclass(frozen=True)
 class RoleFacts:
@@ -33,16 +39,27 @@ m = r.action == p.action && r.tenant == r.role.tenant && r.role.enabled && (r.ro
 """)
     engine = casbin.Enforcer(model)
     engine.enable_auto_save(False)
-    engine.add_policy("system:user:list", "allow")
-    engine.add_policy("system:user:add", "allow")
-    engine.add_policy("system:user:edit", "allow")
+    for purpose in ("read", "create", "update", "export"):
+        engine.add_policy(PERMISSION_CODES[purpose], "allow")
     return engine
 
 
 def user_write_roles(roles, tenant_id, action):
-    permission = {"user.create": "system:user:add", "user.update": "system:user:edit"}[
+    permission = dict(OWNER_ACTIONS[purpose] for purpose in ("create", "update"))[
         action
     ]
+    return _admitted(roles, tenant_id, permission)
+
+
+def user_export_roles(roles, tenant_id):
+    """Only roles that can export may supply rows, fields or relation sources."""
+    eligible = _admitted(roles, tenant_id, PERMISSION_CODES["export"])
+    if not eligible:
+        raise AuthorizationException("缺少操作权限", error_code="MISSING_PERMISSION")
+    return eligible
+
+
+def _admitted(roles, tenant_id, permission):
     return tuple(
         role
         for role in roles

@@ -51,6 +51,7 @@ class UserFieldContext:
     grants: tuple
     base_predicates: tuple
     role_scopes: object
+    unbounded: bool
     generic_grants: tuple | None = field(default=None, repr=False, compare=False)
     _applicable: dict = field(default_factory=dict, repr=False, compare=False)
 
@@ -116,7 +117,15 @@ class UserFieldContext:
 
 class UserFieldContextService:
     async def load(
-        self, db, tx, *, tenant, actor_user_version, grants, _after_plan=False
+        self,
+        db,
+        tx,
+        *,
+        tenant,
+        actor_user_version,
+        grants,
+        role_ids=None,
+        _after_plan=False,
     ):
         tx.assert_session(db)
         (tx.assert_barrier if _after_plan else tx.assert_planning)(tenant.tenant_id)
@@ -129,10 +138,12 @@ class UserFieldContextService:
         actor = await load_current_user(
             db, tenant=tenant, actor_user_version=actor_user_version
         )
-        return await self.for_actor(db, tx, tenant=tenant, actor=actor, grants=grants)
+        return await self.for_actor(
+            db, tx, tenant=tenant, actor=actor, grants=grants, role_ids=role_ids
+        )
 
-    async def for_actor(self, db, tx, *, tenant, actor, grants):
-        """Internal management preview; caller authorizes the actor sample first."""
+    async def for_actor(self, db, tx, *, tenant, actor, grants, role_ids=None):
+        """Use only the authorized subset when an action has its own role set."""
         tx.assert_session(db)
         tx.assert_barrier(tenant.tenant_id)
         if int(actor.tenant_id) != tenant.tenant_id:
@@ -140,6 +151,11 @@ class UserFieldContextService:
         enabled = tuple(role for role in actor.roles if role.status == "1")
         if len(enabled) > 1024:
             raise _limit()
+        if role_ids is not None:
+            selected = frozenset(role_ids)
+            enabled = tuple(r for r in enabled if str(r.role_id) in selected)
+            if not selected or len(enabled) != len(selected):
+                raise _order_error()
         combined = await resolve_data_scope_for_roles(
             db, user=actor, roles=enabled, tenant=tenant
         )
@@ -153,7 +169,12 @@ class UserFieldContextService:
                 true(), *get_user_filters_from_resolution(individual)
             )
         return UserFieldContext(
-            tx, tenant.tenant_id, grants, base, MappingProxyType(scopes)
+            tx,
+            tenant.tenant_id,
+            grants,
+            base,
+            MappingProxyType(scopes),
+            combined.unbounded,
         )
 
 

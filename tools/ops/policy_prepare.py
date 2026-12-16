@@ -194,6 +194,7 @@ class PolicyPreparation:
                 # Revalidate versions and dedicated authority after password work.
                 await self.runtime.field_management(
                     tenant=verified.tenant,
+                    maintenance=True,
                     actor_user_version=verified.user_version,
                     catalog=self.catalog,
                     operation="catalog",
@@ -222,6 +223,7 @@ class PolicyPreparation:
                 identity = self.identities.resolve(token)
                 await _evidence(self.guard, self.processes, self.bootstrap)
                 result = await self.runtime.field_management(
+                    maintenance=True,
                     tenant=identity.tenant,
                     actor_user_version=identity.user_version,
                     catalog=self.catalog,
@@ -272,6 +274,7 @@ class PolicyPreparation:
                 catalog=self.catalog,
                 command=command,
                 qualification=qualification,
+                role_edit=command.get("action") == "publish",
             )
             await self.guard.require_quiescent()
             return result
@@ -295,6 +298,7 @@ class PolicyPreparation:
                     identity = self.identities.resolve(token)
                     await _evidence(self.guard, self.processes, self.bootstrap)
                     await self.runtime.field_management(
+                        maintenance=True,
                         tenant=identity.tenant,
                         actor_user_version=identity.user_version,
                         catalog=self.catalog,
@@ -416,7 +420,8 @@ def create_app(controller, assets=None, *, console_origin=None):
         return execute
 
     app.include_router(
-        create_management_router(management_context), prefix="/system/field-policy"
+        create_management_router(management_context, maintenance=True),
+        prefix="/system/field-policy",
     )
 
     @app.get("/policy-prepare/catalog")

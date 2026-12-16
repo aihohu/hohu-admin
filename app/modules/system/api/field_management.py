@@ -19,6 +19,7 @@ from app.modules.system.schemas.field_management import (
     ManifestDraft,
     ObjectDraft,
     Publish,
+    RolePermissions,
 )
 
 
@@ -79,7 +80,7 @@ async def regular_context(
     return execute
 
 
-def create_management_router(context=regular_context):
+def create_management_router(context=regular_context, *, maintenance=False):
     router = APIRouter()
 
     async def response(execute, operation, payload=None, **target):
@@ -166,6 +167,24 @@ def create_management_router(context=regular_context):
             role_id=role_id,
             object_id=object_id,
         )
+
+    if not maintenance:
+
+        @router.post(
+            "/roles/{role_id}/permissions",
+            openapi_extra=request_contract(RolePermissions),
+        )
+        async def save_permissions(
+            request: Request,
+            role_id: int = Path(gt=0, lt=2**63),
+            execute=Depends(context),
+        ):
+            return await response(
+                execute,
+                "role-save",
+                await bounded_body(request, 4 * 1024 * 1024),
+                role_id=role_id,
+            )
 
     @router.get("/manifests/current")
     async def manifest(execute=Depends(context)):

@@ -49,6 +49,7 @@ from app.modules.system.field_policy.transfer import (
     transfer_denied,
     validate_lineage,
 )
+from app.modules.system.field_policy.user import field_policy as user_policy
 from app.modules.system.models.setting import SystemSetting
 from app.modules.system.models.user_transfer import UserImportBatch
 from app.modules.system.schemas.user_transfer import (
@@ -412,9 +413,9 @@ class ImportAuthorizationCandidate:
         authority = await grant_authority_service.build(
             db, tenant.actor_user_id, tenant=tenant
         )
-        required = {"system:user:import", "system:dept:list"}
+        required = set(user_policy.IMPORT_REQUIREMENTS)
         if has_role_column or any(row.role_input for row in records):
-            required.add("system:user:role-auth")
+            required.add(user_policy.ROLE_ASSIGNMENT_PERMISSION)
         if not required <= authority.permission_codes:
             raise AuthorizationException(
                 "缺少导入权限", error_code="MISSING_PERMISSION"

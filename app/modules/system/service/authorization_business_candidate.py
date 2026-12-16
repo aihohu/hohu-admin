@@ -14,12 +14,13 @@ from app.core.exceptions import (
 )
 from app.core.id_generator import next_id
 from app.db.authorization_plan_session import _order_error
-from app.modules.auth.service import load_live_user_authority
 from app.modules.system.field_policy.ordinary_catalog import (
     CREATE,
+    SURFACES,
     UPDATE,
     production_catalog,
 )
+from app.modules.system.field_policy.registry import MODULE_POLICIES
 from app.modules.system.schemas.data_scope_demo import (
     DataScopeDemoCreate,
     DataScopeDemoUpdate,
@@ -34,6 +35,7 @@ from app.modules.system.service.authorization_resource_catalog import resource_s
 from app.modules.system.service.data_scope_demo_service import data_scope_demo_service
 from app.modules.system.service.ordinary_field_context import (
     load_ordinary_context,
+    omittable_create_fields,
     prove_parent_lookup,
 )
 
@@ -83,9 +85,11 @@ def prepare(operation, payload, ids):
     values = {}
     if action in {"create", "update"}:
         schema = _SURFACES[surface][1 if action == "create" else 2]
-        values = schema.model_validate(payload).model_dump(
-            exclude_unset=action == "update"
-        )
+        parsed = schema.model_validate(payload)
+        values = parsed.model_dump(exclude_unset=action == "update")
+        if action == "create":
+            for name in omittable_create_fields(surface) - parsed.model_fields_set:
+                values.pop(name, None)
     elif payload is not None:
         raise _order_error()
     if (
@@ -127,11 +131,17 @@ class BusinessCandidate:
         if type(command) is not BusinessCommand:
             raise _order_error()
         tx.assert_planning(tenant.tenant_id, exclusive=True)
+        policy = MODULE_POLICIES.get(SURFACES[command.surface][0])
+        permission = (
+            policy.permission(command.action)
+            if policy
+            else f"system:{command.surface}:{_ACTIONS[command.action]}"
+        )
         identity = await read_identity(
             db,
             tenant=tenant,
             actor_user_version=actor_user_version,
-            permissions=(f"system:{command.surface}:{_ACTIONS[command.action]}",),
+            permissions=(permission,),
         )
         facts = await self.discover(db, tenant=tenant, command=command)
         kind = _SURFACES[command.surface][0]
@@ -171,7 +181,7 @@ class BusinessCandidate:
             operation=command.action,
         )
         if kind is K.DATA_SCOPE_DEMO:
-            actor = await load_live_user_authority(db, tenant=tenant)
+            actor = context.actor
             if action == "create":
                 department = await data_scope_demo_service._get_primary_dept_id(
                     db, actor.user_id, tenant=tenant
@@ -182,10 +192,9 @@ class BusinessCandidate:
                         error_code="USER_NO_PRIMARY_DEPT",
                     )
                 values |= {"dept_id": department, "create_by": actor.user_id}
-            else:
-                await data_scope_demo_service._get_visible(
-                    db, command.ids[0], actor, tenant=tenant
-                )
+            elif not context.record(targets[0]).role_ids:
+                # The locked target must be covered by this exact write action.
+                raise NotFoundException("演示数据")
         elif kind is K.DICT_TYPE:
             if action in {"delete", "batch-delete"} and any(
                 row["dict_type"] in {target["dict_type"] for target in targets}

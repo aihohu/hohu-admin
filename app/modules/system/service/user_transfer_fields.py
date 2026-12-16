@@ -17,6 +17,7 @@ from app.modules.system.field_policy.evaluator import (
     resolve_record_fields,
     validate_write_fields,
 )
+from app.modules.system.field_policy.list_admission import user_export_roles
 from app.modules.system.field_policy.ordinary_catalog import production_catalog
 from app.modules.system.field_policy.transfer import (
     EXPORT_COLUMNS,
@@ -85,11 +86,18 @@ class UserTransferFields:
     def __init__(self, *, legacy_assets=False):
         self.legacy_assets = legacy_assets
 
-    async def context(self, db, tx, *, tenant, version, _after_plan=False):
+    async def context(
+        self, db, tx, *, tenant, version, exporting=False, _after_plan=False
+    ):
         tx.assert_session(db)
         tx.assert_barrier(tenant.tenant_id)
         actor = await load_current_user(db, tenant=tenant, actor_user_version=version)
-        role_ids = tuple(str(r.role_id) for r in actor.roles if r.status == "1")
+        roles = (
+            user_export_roles(actor.roles, tenant.tenant_id)
+            if exporting
+            else actor.roles
+        )
+        role_ids = tuple(str(r.role_id) for r in roles if r.status == "1")
         generic = await db.scalar(
             select(FieldPolicyHead.tenant_id).where(
                 FieldPolicyHead.tenant_id == tenant.tenant_id
@@ -115,6 +123,7 @@ class UserTransferFields:
             tenant=tenant,
             actor_user_version=version,
             grants=_rules(role_ids) if active is None else active,
+            role_ids=role_ids if exporting else None,
             _after_plan=_after_plan,
         )
         return replace(result, generic_grants=grants) if generic is not None else result
@@ -225,7 +234,9 @@ class UserTransferFields:
         return result
 
     async def export(self, db, tx, *, tenant, version, filters):
-        context = await self.context(db, tx, tenant=tenant, version=version)
+        context = await self.context(
+            db, tx, tenant=tenant, version=version, exporting=True
+        )
         await self.coverage(db, tx, context, export_query_plan(filters))
         if context.generic_grants is not None:
             projection, ids = await project_rows(
@@ -393,13 +404,19 @@ class UserTransferFields:
         _reprove=False,
     ):
         context = await self.context(
-            db, tx, tenant=tenant, version=version, _after_plan=_after_plan
+            db,
+            tx,
+            tenant=tenant,
+            version=version,
+            exporting=kind == "export",
+            _after_plan=_after_plan,
         )
         lineage = row.get("field_lineage")
         if lineage is None:
             # Only this explicitly guarded production compatibility path admits
             # historical assets. Strict adapters call validate_lineage directly.
-            if self.legacy_assets:
+            # Without row provenance a bounded exporter cannot prove the old bytes.
+            if self.legacy_assets and (kind != "export" or context.unbounded):
                 await require_legacy_field_policy(db, tx, tenant_id=tenant.tenant_id)
                 return None
             raise transfer_denied()
@@ -428,7 +445,7 @@ class UserTransferFields:
             stamp=original_stamp if _reprove else stamp,
         )
         if kind == "export":
-            if _reprove:
+            if _reprove or stamp.get("policy_kind") == "generic":
                 try:
                     filters = exports.UserExportFilter.model_validate(
                         row["filter_snapshot"]["filter"]

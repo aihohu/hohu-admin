@@ -4,35 +4,30 @@ from dataclasses import replace
 
 from app.core.exceptions import BusinessException
 from app.core.field_policy import Grant
-from app.core.field_policy.documents import rule_key
-
-CONTACT_MASKS = {"phone": "phone/v1", "email": "email/v1"}
-DEPT = "system.dept"
+from app.core.field_policy.contracts import require
+from app.modules.system.field_policy.dept.field_policy import (
+    CONTACT_MASKS,
+    PERMISSION_CODES,
+    supports,
+)
+from app.modules.system.field_policy.dept.field_policy import OBJECT_ID as DEPT
+from app.modules.system.field_policy.role_rules import preserve_bound_rules
 
 
 def department_revision_rules(current, submitted):
-    """Only contacts are editable in a legacy allowlist under department defaults."""
-    if (
-        current is None
-        or current["archived_at"] is not None
-        or not isinstance(current["rules"], list)
-    ):
-        return submitted
-    protected = {
-        rule_key(rule): rule
-        for rule in current["rules"]
-        if rule["field_id"] not in CONTACT_MASKS
-    }
-    if not isinstance(submitted, list) or any(
-        protected.get(rule_key(rule)) != rule
-        for rule in submitted
-        if rule["field_id"] not in CONTACT_MASKS
-    ):
+    """Retain bound rules outside the declared field/use pairs during role edits."""
+    previous = current["rules"] if current and current["archived_at"] is None else None
+    wrapped = isinstance(submitted, dict)
+    if isinstance(previous, list) and wrapped:
         raise BusinessException(
             422, "仅可变更部门联系方式规则", error_code="FIELD_POLICY_INVALID"
         )
-    contacts = [rule for rule in submitted if rule["field_id"] in CONTACT_MASKS]
-    return sorted([*protected.values(), *contacts], key=rule_key)
+    if wrapped:
+        require(
+            set(submitted) == {"department_defaults", "rules"}
+            and submitted["department_defaults"] is True
+        )
+    return preserve_bound_rules(previous, submitted, supports)
 
 
 def role_functions(roles):
@@ -59,10 +54,8 @@ def cap_contact(grant):
 
 def function_allows(access, super_role, permissions):
     if access.operation in {"create", "update"}:
-        return (
-            "system:dept:add" if access.operation == "create" else "system:dept:edit"
-        ) in permissions
-    return super_role or "system:dept:list" in permissions
+        return PERMISSION_CODES[access.operation] in permissions
+    return super_role or PERMISSION_CODES["read"] in permissions
 
 
 def department_grants(catalog, tenant_id, role_id, super_role, permissions):

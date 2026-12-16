@@ -33,8 +33,9 @@ from app.modules.system.field_policy.department_defaults import (
     cap_contact,
     role_functions,
 )
+from app.modules.system.field_policy.dept.field_policy import CONTACT_MASKS
 from app.modules.system.field_policy.generic_compat import convert_legacy_grants
-from app.modules.system.field_policy.list_admission import FieldRoles
+from app.modules.system.field_policy.list_admission import FieldRoles, user_export_roles
 from app.modules.system.field_policy.ordinary_catalog import (
     production_catalog as relation_catalog,
 )
@@ -364,6 +365,8 @@ async def load_relation_read_context(
         )
     roles = tuple(r for r in actor.roles if r.status == "1")
     limit(len(roles) <= 1024)
+    if action in {"transfer.user-export", "transfer.export-download"}:
+        roles = user_export_roles(roles, tenant.tenant_id)
     catalog = relation_catalog()
     permissions = frozenset(collect_user_buttons(actor))
     if action == "user.own-read":
@@ -455,7 +458,7 @@ async def _build_context(
                     for g in grants
                     if not (
                         g.ref.object_id == DEPT
-                        and g.ref.field_id in {"phone", "email"}
+                        and g.ref.field_id in CONTACT_MASKS
                         and g.access.operation in {"create", "update"}
                     )
                 )

@@ -58,7 +58,8 @@ def identity(value):
 
 def sequence(value, size, cls=None):
     require(type(value) is tuple)
-    limit(len(value) <= size)
+    if size is not None:
+        limit(len(value) <= size)
     if cls is not None:
         require(all(type(item) is cls for item in value))
 
@@ -201,11 +202,12 @@ class Catalog:
                 and obj.domain_kind in DOMAINS
                 and obj.object_id not in object_map
             )
-            require(type(obj.max_rules) is int and 1 <= obj.max_rules <= 2048)
+            require(type(obj.max_rules) is int and 1 <= obj.max_rules)
             require(
-                type(obj.max_rule_bytes) is int and 1 <= obj.max_rule_bytes <= 262144
+                type(obj.max_rule_bytes) is int
+                and 1 <= obj.max_rule_bytes <= 64 * 1024 * 1024
             )
-            sequence(obj.fields, 256, FieldSpec)
+            sequence(obj.fields, None, FieldSpec)
             normalized = []
             for field in obj.fields:
                 name(field.field_id)
@@ -270,13 +272,24 @@ class Catalog:
                 normalized.append(normalized_field)
                 edges += len(field.sources)
                 limit(edges <= 4096)
+            capacity = sum(len(field.accesses) for field in normalized)
+            # A compact selection can expand to one grant per declared field/use.
+            # Preserve budgets explicitly tightened by a module.
+            rule_limit = (
+                max(obj.max_rules, capacity) if obj.max_rules == 2048 else obj.max_rules
+            )
+            byte_limit = (
+                max(obj.max_rule_bytes, capacity * 512)
+                if obj.max_rule_bytes == 262144
+                else obj.max_rule_bytes
+            )
             object_map[obj.object_id] = ObjectSpec(
                 obj.object_id,
                 obj.domain_kind,
                 obj.scope_adapter,
                 tuple(sorted(normalized, key=lambda f: f.field_id)),
-                obj.max_rules,
-                obj.max_rule_bytes,
+                rule_limit,
+                byte_limit,
             )
         visiting, depths = set(), {}
 
@@ -303,8 +316,8 @@ class Catalog:
             )
             sequence(action.object_ids, 64, str)
             sequence(action.permission_codes, 64, str)
-            sequence(action.uses, 256, FieldUse)
-            sequence(action.read_caps, 256, tuple)
+            sequence(action.uses, None, FieldUse)
+            sequence(action.read_caps, None, tuple)
             require(
                 len(set(action.object_ids)) == len(action.object_ids)
                 and len(set(action.permission_codes)) == len(action.permission_codes)
@@ -336,6 +349,7 @@ class Catalog:
                     require(
                         FieldUse(use.ref, Access("read", "management.read")) in use_set
                     )
+            readable = {u.ref for u in action.uses if u.access.operation in READS}
             cap_refs = set()
             for cap in action.read_caps:
                 require(
@@ -343,12 +357,7 @@ class Catalog:
                 )
                 ref, level = cap
                 require(ref in field_map and ref not in cap_refs and level in LEVELS)
-                require(
-                    any(
-                        u.ref == ref and u.access.operation in READS
-                        for u in action.uses
-                    )
-                )
+                require(ref in readable)
                 require(level != "masked" or field_map[ref].mask_id is not None)
                 cap_refs.add(ref)
             action_map[action.action_id] = ActionSpec(

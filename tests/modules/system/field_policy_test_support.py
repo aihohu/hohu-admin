@@ -20,7 +20,7 @@ from app.modules.system.models.user import User
 
 _MIGRATION = (
     Path(__file__).resolve().parents[3]
-    / "alembic/versions/e0202a000001_user_field_policy_storage.py"
+    / "alembic/versions/e0204a000001_user_field_policy.py"
 )
 
 
@@ -30,23 +30,16 @@ def _install(connection, *, active=False) -> None:
     )
     migration = runpy.run_path(str(_MIGRATION))
     with Operations.context(MigrationContext.configure(connection)):
-        migration["upgrade"]()
+        migration["_upgrade_storage"]()
         if active:
-            runpy.run_path(
-                str(
-                    _MIGRATION.with_name("e0204a000001_user_field_policy_activation.py")
-                )
-            )["upgrade"]()
+            migration["_upgrade_activation"]()
             runpy.run_path(
                 str(_MIGRATION.with_name("e020f1200001_generic_field_policy.py"))
             )["upgrade"]()
-            runpy.run_path(
-                str(_MIGRATION.with_name("e020ac100001_user_list_policy.py"))
-            )["upgrade"]()
-            department = runpy.run_path(
-                str(_MIGRATION.with_name("e020ac100003_department_defaults.py"))
+            policy = runpy.run_path(
+                str(_MIGRATION.with_name("e020ac100006_module_field_policy.py"))
             )
-            department["constraint"](department["NEW"])
+            policy["replace_check"](policy["NEW"])
 
 
 @asynccontextmanager

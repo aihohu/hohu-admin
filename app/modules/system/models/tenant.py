@@ -112,6 +112,9 @@ class Tenant(Base):
     department_contact_defaults: Mapped[bool] = mapped_column(
         Boolean, server_default=true()
     )
+    role_field_save_enabled: Mapped[bool] = mapped_column(
+        Boolean, server_default=true()
+    )
     bootstrap_fingerprint: Mapped[str | None] = mapped_column(
         String(64),
         nullable=True,

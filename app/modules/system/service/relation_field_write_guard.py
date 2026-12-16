@@ -197,6 +197,9 @@ async def load_relation_write_context(
                 role_ids=tuple(str(r.role_id) for r in roles),
                 list_defaults=user_action is not None,
                 department_roles=role_functions(roles) if obj == DEPT else None,
+                creating_roles=role_functions(roles)
+                if obj == "system.user" and user_action == "user.create"
+                else None,
             )
     permissions = frozenset(collect_user_buttons(actor))
     if any(r.role_code == "R_SUPER" for r in roles):

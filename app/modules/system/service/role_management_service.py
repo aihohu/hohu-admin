@@ -1112,12 +1112,20 @@ class RoleManagementService:
         status: str | None = None,
         limit: int = 20,
         offset: int = 0,
+        managed_after: int | None = None,
     ) -> tuple[list[RoleSummary], int, tuple[int, ...]]:
         authority = await grant_authority_service.build(
             db, actor_user_id, tenant=tenant
         )
-        self._require_permission(authority, "system:role:list")
+        if managed_after is None:
+            self._require_permission(authority, "system:role:list")
+        elif not authority.permission_codes.intersection(
+            {"system:role:field-policy-view", "system:role:field-policy-edit"}
+        ):
+            self._raise_authority_exceeded()
         filters = []
+        if managed_after is not None:
+            filters.append(Role.role_id > managed_after)
         if query:
             normalized = query.strip().casefold()
             filters.append(
@@ -1148,47 +1156,89 @@ class RoleManagementService:
             filters.append(Role.data_scope == data_scope)
         if status is not None:
             filters.append(Role.status == status)
-        contributor_ids = tuple(
-            int(value)
-            for value in (
-                await db.execute(
-                    select(Role.role_id)
-                    .where(Role.tenant_id == tenant.tenant_id, *filters)
-                    .order_by(Role.role_code, Role.role_id)
-                )
-            ).scalars()
+        contributor_ids = (
+            ()
+            if managed_after is not None
+            else tuple(
+                int(value)
+                for value in (
+                    await db.execute(
+                        select(Role.role_id)
+                        .where(Role.tenant_id == tenant.tenant_id, *filters)
+                        .order_by(Role.role_code, Role.role_id)
+                    )
+                ).scalars()
+            )
         )
         total = len(contributor_ids)
-        roles = list(
-            (
-                await db.execute(
-                    select(Role)
-                    .where(Role.tenant_id == tenant.tenant_id, *filters)
-                    .options(
-                        selectinload(Role.menus),
-                        selectinload(Role.depts),
-                        selectinload(Role.users).selectinload(User.depts),
-                        selectinload(Role.users)
-                        .selectinload(User.roles)
-                        .selectinload(Role.menus),
-                        selectinload(Role.users)
-                        .selectinload(User.roles)
-                        .selectinload(Role.depts),
-                    )
-                    .order_by(Role.role_code, Role.role_id)
-                    .offset(offset)
-                    .limit(limit)
-                )
+        query_roles = (
+            select(Role)
+            .where(Role.tenant_id == tenant.tenant_id, *filters)
+            .options(
+                selectinload(Role.menus),
+                selectinload(Role.depts),
+                selectinload(Role.users).selectinload(User.depts),
+                selectinload(Role.users)
+                .selectinload(User.roles)
+                .selectinload(Role.menus),
+                selectinload(Role.users)
+                .selectinload(User.roles)
+                .selectinload(Role.depts),
             )
-            .scalars()
-            .unique()
         )
+        if managed_after is not None:
+            summaries = []
+            cursor = managed_after
+            while len(summaries) < limit:
+                batch = list(
+                    await db.scalars(
+                        query_roles.where(Role.role_id > cursor)
+                        .order_by(Role.role_id)
+                        .limit(100)
+                    )
+                )
+                if not batch:
+                    break
+                candidates = await self._assess_roles(
+                    db, authority, actor_user_id, tenant, batch
+                )
+                summaries.extend(row for row in candidates if row.delegable)
+                cursor = int(batch[-1].role_id)
+            return summaries[:limit], 0, ()
+        roles = list(
+            await db.scalars(
+                query_roles.order_by(Role.role_code, Role.role_id)
+                .offset(offset)
+                .limit(limit)
+            )
+        )
+        return (
+            await self._assess_roles(db, authority, actor_user_id, tenant, roles),
+            total,
+            contributor_ids,
+        )
+
+    async def _assess_roles(self, db, authority, actor_user_id, tenant, roles):
         agents = await self._active_agent_ids_by_role(
             db,
             {int(role.role_id) for role in roles},
             tenant=tenant,
         )
         summaries: list[RoleSummary] = []
+        members = {int(user.user_id): user for role in roles for user in role.users}
+        materialized = (
+            await user_role_assignment_service.materialize_role_set_authorities(
+                db,
+                tenant=tenant,
+                candidates=[
+                    (user, list(user.roles), list(user.depts))
+                    for user in members.values()
+                ],
+            )
+            if members
+            else []
+        )
+        member_authorities = dict(zip(members, materialized, strict=True))
         for role in roles:
             reason: str | None = None
             member_ids = {int(user.user_id) for user in role.users}
@@ -1221,16 +1271,9 @@ class RoleManagementService:
             ):
                 reason = "AI_ROLE_GLOBAL_IMPACT_OUT_OF_SCOPE"
             if reason is None and role.users:
-                current = (
-                    await user_role_assignment_service.materialize_role_set_authorities(
-                        db,
-                        tenant=tenant,
-                        candidates=[
-                            (member, list(member.roles), list(member.depts))
-                            for member in role.users
-                        ],
-                    )
-                )
+                current = [
+                    member_authorities[int(member.user_id)] for member in role.users
+                ]
                 try:
                     self._ensure_materialized_dominated(authority, current)
                 except AuthorizationException:
@@ -1247,7 +1290,7 @@ class RoleManagementService:
                     blocked_reason_code=reason,
                 )
             )
-        return summaries, total, contributor_ids
+        return summaries
 
 
 role_management_service = RoleManagementService()

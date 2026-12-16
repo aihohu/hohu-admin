@@ -389,6 +389,7 @@ class _Transaction(GenericPolicyTransaction):
         self._all_tenants = False
         self._deleted = set()
         self._mutations = {}
+        self._role_change = None
         self._aggregate_tenant = None
         self._aggregate_global = False
         self._global_mutations = 0
@@ -1140,6 +1141,30 @@ class _Transaction(GenericPolicyTransaction):
             raise
 
     @asynccontextmanager
+    async def role_permissions(self, tenant_id):
+        """A menu aggregate may share the following field publication's B advance."""
+        try:
+            self._check(locked=True)
+            self._require_exclusive_tenant(tenant_id)
+            if (
+                self._role_change is not None
+                or self._aggregate_tenant is not None
+                or self._generic is not None
+            ):
+                raise _order_error()
+            frame = {"tenant_id": tenant_id, "published": False}
+            self._role_change = frame
+            yield
+            self._check(locked=True)
+            if not frame["published"]:
+                raise _order_error()
+        except BaseException:
+            self._journal.fail()
+            raise
+        finally:
+            self._role_change = None
+
+    @asynccontextmanager
     async def aggregate(self, tenant_id):
         try:
             self._check(locked=True)
@@ -1151,6 +1176,11 @@ class _Transaction(GenericPolicyTransaction):
                 or self._aggregate_global
             ):
                 raise _order_error()
+            if self._role_change is not None and (
+                self._role_change["tenant_id"] != tenant_id
+                or self._role_change["published"]
+            ):
+                raise _order_error()
             self._aggregate_tenant = tenant_id
             before = self._mutations.get(tenant_id, 0)
             yield
@@ -1159,7 +1189,8 @@ class _Transaction(GenericPolicyTransaction):
                 self._creation is not None
                 and self._creation.get("created") == tenant_id
             ):
-                await self._bump_tenants((tenant_id,))
+                if self._role_change is None:
+                    await self._bump_tenants((tenant_id,))
         except BaseException:
             self._journal.fail()
             raise
@@ -2218,6 +2249,7 @@ class AuthorizationTransactionService:
                     or tx._aggregate_global
                     or tx._policy is not None
                     or tx._generic is not None
+                    or tx._role_change is not None
                     or (creation and (not tx._creation["selected"] or tx._plan is None))
                     or db.new
                     or db.dirty

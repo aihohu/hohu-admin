@@ -410,6 +410,32 @@ class ResultProjectionService:
         except (JWTError, KeyError, TypeError, ValueError):
             return None
 
+    async def refresh_terminal_downloads(
+        self,
+        db: AsyncSession,
+        user: Any,
+        *,
+        tenant: TenantContext,
+        lineage: ProjectionLineage,
+        action: AiPreparedAction,
+    ) -> tuple[Any, Any]:
+        """Refresh one terminal result and its card under the same resource checks."""
+        data = action.result_data
+        export_ids = []
+        if action.execute_tool_name == "user.export" and isinstance(data, dict):
+            export_id = data.get("exportId") or data.get("export_id")
+            if export_id:
+                export_ids.append(str(export_id))
+        data, ui = await self.refresh_download_urls(
+            db,
+            user,
+            tenant=tenant,
+            lineage=lineage,
+            value=[data, action.result_ui],
+            resource_ids=export_ids,
+        )
+        return data, ui
+
     async def refresh_download_urls(
         self,
         db: AsyncSession,

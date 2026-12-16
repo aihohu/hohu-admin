@@ -25,6 +25,7 @@ def defaults_stamp(tid, catalog, head, g_epoch, b_epoch):
             b_epoch,
             head["function_field_defaults"],
             head["department_contact_defaults"],
+            head["role_field_save_enabled"],
         ]
     )
 
