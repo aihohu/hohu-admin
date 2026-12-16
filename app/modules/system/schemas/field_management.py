@@ -52,13 +52,20 @@ class ManifestDraft(Closed):
 
 
 class FieldSelections(Closed):
-    read: list[str] = Field(max_length=32)
-    query: list[str] = Field(max_length=32)
-    create: list[str] | None = Field(default=None, max_length=32)
-    update: list[str] | None = Field(default=None, max_length=32)
+    read: list[str] | None = None
+    query: list[str] | None = None
+    create: list[str] | None = None
+    update: list[str] | None = None
+    export: list[str] | None = None
+    import_create: list[str] | None = None
+    import_update: list[str] | None = None
+    import_match: list[str] | None = None
+    import_relations: list[str] | None = None
 
 
 class ListPolicy(FieldSelections):
+    read: list[str]
+    query: list[str]
     mode: Literal["restrict_selected", "allow_selected"]
     sensitive: FieldSelections | None = None
 
@@ -98,6 +105,38 @@ class Mutation(Closed):
 
 class Publish(ObjectDraft, Mutation):
     preview_digest: str = Field(min_length=1, max_length=512)
+
+
+class MenuSelection(Closed):
+    before: list[Decimal] = Field(max_length=8192)
+    after: list[Decimal] = Field(max_length=256)
+
+    @field_validator("before", "after")
+    @classmethod
+    def unique_ids(cls, values):
+        if len(values) != len(set(values)) or any(
+            not 0 < int(v) < 2**63 for v in values
+        ):
+            raise ValueError("Invalid menu identity")
+        return values
+
+
+class RoleObjectChange(ObjectDraft):
+    object_id: str = Field(min_length=1, max_length=96)
+    preview_digest: str = Field(min_length=1, max_length=512)
+
+
+class RolePermissions(Mutation):
+    expected_epoch: Decimal
+    menu: MenuSelection | None = None
+    changes: list[RoleObjectChange] = Field(min_length=1)
+
+    @field_validator("changes")
+    @classmethod
+    def unique_objects(cls, changes):
+        if len({c.object_id for c in changes}) != len(changes):
+            raise ValueError("Duplicate object")
+        return changes
 
 
 class Build(ManifestDraft, Mutation):
@@ -147,6 +186,7 @@ class Page(Closed):
 
 
 class ConfirmDefaults(Mutation):
+    confirm_effective_save: bool = False
     expected_version: Decimal
     expected_epoch: Decimal
     stamp: Digest
@@ -177,6 +217,7 @@ def parse_management(operation, value):
         "manifest": Closed,
         "preview": ObjectDraft,
         "publish": Publish,
+        "role-save": RolePermissions,
         "manifest-preview": ManifestDraft,
         "build": Build,
         "ready": Activation,

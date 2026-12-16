@@ -13,6 +13,7 @@ from app.core.tenant import TenantContext
 from app.db.authorization_http import business_read, business_write
 from app.db.session import get_db
 from app.modules.auth.service import get_current_tenant_context
+from app.modules.system.data_scope_demo.field_policy import POLICY
 from app.modules.system.models.user import User
 from app.modules.system.schemas.data_scope_demo import (
     DataScopeDemoCreate,
@@ -33,7 +34,7 @@ router = APIRouter()
     response_model_exclude_unset=True,
     summary="获取数据权限演示数据列表",
     description="应用 data_scope 过滤，不同 scope 用户看到不同子集",
-    dependencies=[Depends(require_permissions("system:data-scope-demo:list"))],
+    dependencies=[Depends(require_permissions(POLICY.permission("list")))],
 )
 async def get_data_scope_demo_list(
     query: DataScopeDemoQuery = Depends(),
@@ -43,7 +44,7 @@ async def get_data_scope_demo_list(
 ):
     """演示数据列表（核心：数据权限过滤生效）"""
     page_data = await business_read(
-        db, current_user, tenant=tenant, operation="data-scope-demo.list", query=query
+        db, current_user, tenant=tenant, operation=POLICY.action_id("list"), query=query
     )
     return ResponseModel.success(data=page_data)
 
@@ -54,7 +55,7 @@ async def get_data_scope_demo_list(
     response_model_exclude_unset=True,
     summary="创建演示数据",
     description="dept_id/create_by 从 current_user 注入，前端无法伪造",
-    dependencies=[Depends(require_permissions("system:data-scope-demo:add"))],
+    dependencies=[Depends(require_permissions(POLICY.permission("create")))],
 )
 async def add_data_scope_demo(
     data_in: DataScopeDemoCreate,
@@ -67,7 +68,7 @@ async def add_data_scope_demo(
         db,
         current_user,
         tenant=tenant,
-        operation="data-scope-demo.create",
+        operation=POLICY.action_id("create"),
         payload=data_in,
     )
     demo = DataScopeDemoProjection.model_validate(result)
@@ -79,7 +80,7 @@ async def add_data_scope_demo(
     response_model=ResponseModel[DataScopeDemoProjection],
     response_model_exclude_unset=True,
     summary="更新演示数据",
-    dependencies=[Depends(require_permissions("system:data-scope-demo:edit"))],
+    dependencies=[Depends(require_permissions(POLICY.permission("update")))],
 )
 async def update_data_scope_demo(
     demo_id: int,
@@ -93,7 +94,7 @@ async def update_data_scope_demo(
         db,
         current_user,
         tenant=tenant,
-        operation="data-scope-demo.update",
+        operation=POLICY.action_id("update"),
         payload=data_in,
         ids=(demo_id,),
     )
@@ -106,7 +107,7 @@ async def update_data_scope_demo(
     response_model=ResponseModel,
     response_model_exclude_unset=True,
     summary="删除演示数据",
-    dependencies=[Depends(require_permissions("system:data-scope-demo:delete"))],
+    dependencies=[Depends(require_permissions(POLICY.permission("delete")))],
 )
 async def delete_data_scope_demo(
     demo_id: int,
@@ -119,7 +120,7 @@ async def delete_data_scope_demo(
         db,
         current_user,
         tenant=tenant,
-        operation="data-scope-demo.delete",
+        operation=POLICY.action_id("delete"),
         ids=(demo_id,),
     )
     return ResponseModel.success(msg="删除成功")

@@ -36,7 +36,15 @@ PERMISSIONS = {
 
 class GenericFieldPolicyOwner:
     async def execute(
-        self, db, *, tenant, actor_user_version, catalog, command, qualification=None
+        self,
+        db,
+        *,
+        tenant,
+        actor_user_version,
+        catalog,
+        command,
+        qualification=None,
+        role_edit=False,
     ):
         require_candidate_session(db)
         action = command.get("action") if type(command) is dict else None
@@ -76,6 +84,7 @@ class GenericFieldPolicyOwner:
                             catalog=catalog,
                             command=command,
                             qualification=qualification,
+                            role_edit=role_edit,
                         )
                         await tx.lock(plan.lock_plan)
                         await load_current_user(

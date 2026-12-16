@@ -10,7 +10,7 @@ from app.core.exceptions import BusinessException
 from app.core.field_policy import FieldRef, Grant
 from app.core.field_policy.documents import catalog_parts, rules_document
 from app.core.field_policy.qualification import Qualification
-from app.db.base import user_roles
+from app.db.base import role_menus, user_depts, user_roles
 from app.modules.system.field_policy.ordinary_catalog import (
     READ,
     SURFACES,
@@ -20,6 +20,7 @@ from app.modules.system.models.data_scope_demo import DataScopeDemo
 from app.modules.system.models.dept import Dept
 from app.modules.system.models.dict_data import DictData
 from app.modules.system.models.dict_type import DictType
+from app.modules.system.models.menu import Menu
 from app.modules.system.models.role import Role
 from app.modules.system.models.user import User
 from app.modules.system.schemas.data_scope_demo import DataScopeDemoQuery
@@ -39,7 +40,9 @@ from tests.modules.system.test_generic_policy_persistence import run
 from tests.modules.system.test_generic_policy_transitions import command
 
 
-async def activate(system_sessions, monkeypatch, *, missing=(), extra_grants=()):
+async def activate(
+    system_sessions, monkeypatch, *, missing=(), extra_grants=(), demo_policy=None
+):
     factory, plain = system_sessions
     catalog = production_catalog()
     monkeypatch.setattr(settings, "RELEASE_BUILD_SHA", "b" * 40)
@@ -66,6 +69,8 @@ async def activate(system_sessions, monkeypatch, *, missing=(), extra_grants=())
         rules = rules_document(
             catalog, grants, tenant_id=0, role_id=201, object_id=object_id
         )
+        if object_id == "system.data_scope_demo" and demo_policy is not None:
+            rules = {"list_policy": demo_policy, "rules": []}
         await run(
             policies,
             command(
@@ -123,11 +128,16 @@ async def activate(system_sessions, monkeypatch, *, missing=(), extra_grants=())
 async def test_demo_field_grant_cannot_cross_its_own_role_scope(
     business, system_sessions, monkeypatch
 ):
-    _, plain, owner = business
+    execute, plain, owner = business
     async with plain() as db, db.begin():
         await db.execute(
             insert(Dept).values(
                 tenant_id=0, dept_id=401, dept_name="demo", ancestors="0", status="1"
+            )
+        )
+        await db.execute(
+            insert(user_depts).values(
+                tenant_id=0, user_id=101, dept_id=401, is_primary="Y"
             )
         )
         await db.execute(
@@ -152,6 +162,20 @@ async def test_demo_field_grant_cannot_cross_its_own_role_scope(
         await db.execute(
             insert(user_roles).values(tenant_id=0, user_id=101, role_id=501)
         )
+        # The self-only role participates in the list through its own action.
+        await db.execute(
+            insert(Menu).values(
+                tenant_id=0,
+                menu_id=9001,
+                menu_name="List demo",
+                menu_type="F",
+                status="1",
+                permission="system:data-scope-demo:list",
+            )
+        )
+        await db.execute(
+            insert(role_menus).values(tenant_id=0, role_id=501, menu_id=9001)
+        )
         for key, creator in ((701, 101), (702, 901)):
             await db.execute(
                 insert(DataScopeDemo).values(
@@ -167,7 +191,13 @@ async def test_demo_field_grant_cannot_cross_its_own_role_scope(
     await activate(
         system_sessions,
         monkeypatch,
-        missing=(("content", "read"),),
+        demo_policy={
+            "mode": "allow_selected",
+            "read": ["title"],
+            "query": ["status"],
+            "create": ["title"],
+            "update": ["title"],
+        },
         extra_grants=(
             Grant(0, "501", FieldRef("system.data_scope_demo", "content"), READ),
         ),
@@ -181,6 +211,22 @@ async def test_demo_field_grant_cannot_cross_its_own_role_scope(
     assert page["total"] == 2
     own, other = page["records"]
     assert own["content"] == "secret" and "content" not in other
+    with pytest.raises(BusinessException) as denied_query:
+        await owner.read(
+            tenant=TENANT,
+            actor_user_version=1,
+            operation="data-scope-demo.list",
+            query=DataScopeDemoQuery(title="record"),
+        )
+    assert denied_query.value.code == 403
+    for operation, ids in [("create", ()), ("update", (702,))]:
+        with pytest.raises(BusinessException) as denied_write:
+            await execute(
+                f"data-scope-demo.{operation}",
+                ids=ids,
+                payload={"title": "record", "content": "changed"},
+            )
+        assert denied_write.value.code == 403
 
 
 async def test_hidden_value_absent_and_query_denied_before_filtering(

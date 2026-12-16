@@ -31,8 +31,8 @@ async def test_measure_ordinary_page_and_write_budget(
     execute, _, owner = business
     measured = []
 
-    def budget(db):
-        result = AuthorizationReadBudget()
+    def budget(db, read_budget=None):
+        result = read_budget if read_budget is not None else AuthorizationReadBudget()
         measured.append(result)
         return bounded_authorization_reads(db, result)
 

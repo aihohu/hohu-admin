@@ -95,6 +95,12 @@ INGRESS_CONTRACTS = MappingProxyType(
             "TransferOwner / TransferReadOwner / UploadOwner",
             "Original lineage, read+purpose, owner, current source, file hash/manifest",
         ),
+        "role-permissions": (
+            "special",
+            "tenant-role-permissions",
+            "FieldManagementOwner / save_permissions",
+            "Normal admission only; menu authorization and role-scoped field revisions share one transaction",
+        ),
         "field-management": (
             "special",
             "tenant-field-controller",
@@ -1306,6 +1312,14 @@ INGRESS_BINDINGS = (
         "APIRoute",
         "app.modules.system.api.field_management.create_management_router.<locals>.publish",
         "field-management",
+        "always",
+    ),
+    (
+        ("POST",),
+        "/system/field-policy/roles/{role_id}/permissions",
+        "APIRoute",
+        "app.modules.system.api.field_management.create_management_router.<locals>.save_permissions",
+        "role-permissions",
         "always",
     ),
     (

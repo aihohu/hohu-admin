@@ -35,6 +35,7 @@ async def read_manifest(
     catalog,
     load_grants=True,
     department_defaults=None,
+    user_modes=None,
 ):
     row = (
         (
@@ -76,6 +77,10 @@ async def read_manifest(
                 .as_boolean()
                 .label("department_defaults")
             )
+        if user_modes is not None:
+            statement = statement.add_columns(
+                r.c.rules["list_policy"].is_not(None).label("user_mode")
+            )
     items, grants, last = [], [], (0, "")
     while True:
         page = (
@@ -102,6 +107,12 @@ async def read_manifest(
                 and item["department_defaults"] is True
             ):
                 department_defaults.add(str(item["role_id"]))
+            if (
+                user_modes is not None
+                and item["object_id"] == "system.user"
+                and item["user_mode"]
+            ):
+                user_modes.add(str(item["role_id"]))
             if item["catalog_digest"] != catalog.digest:
                 raise _unavailable()
             if load_grants:

@@ -9,7 +9,7 @@ from sqlalchemy import delete, insert, select, update
 from app.core.exceptions import BusinessException
 from app.db.authorization_field_management_owner import FieldManagementOwner
 from app.db.base import role_menus
-from app.modules.system.field_policy.ordinary_catalog import ordinary_catalog
+from app.modules.system.data_scope_demo.field_policy import POLICY
 from app.modules.system.models.field_policy import FieldPolicyHead, FieldPolicyRevision
 from app.modules.system.models.menu import Menu
 from app.modules.system.models.user_field_policy import UserFieldPolicyState
@@ -31,7 +31,9 @@ DEMO = "system.data_scope_demo"
 
 @pytest.fixture
 async def managed(admin_sessions):
-    return await seed_policy_object(admin_sessions, ordinary_catalog().objects[DEMO])
+    return await seed_policy_object(
+        admin_sessions, POLICY.object_spec, actions=POLICY.actions()
+    )
 
 
 async def call(managed, operation, payload=None, *, role_id=201, object_id=DEMO):
@@ -67,6 +69,34 @@ async def permissions(managed):
         await db.commit()
 
 
+async def test_demo_object_mode_previews_persists_and_reopens(managed):
+    await permissions(managed)
+    document = await call(managed, "object")
+    assert "demo_id" not in document["listFields"]["read"]
+    assert set(document["listFields"]) == {"read", "query", "create", "update"}
+    policy = {
+        "mode": "allow_selected",
+        "read": ["title"],
+        "query": ["status"],
+        "create": [],
+        "update": ["content"],
+    }
+    payload = draft(document) | {"rules": [], "listPolicy": policy}
+    preview = await call(managed, "preview", payload)
+    assert preview["listMode"] == "allow_selected"
+    await call(
+        managed,
+        "publish",
+        payload
+        | {
+            "previewDigest": preview["previewDigest"],
+            "reason": "demo fields",
+            "requestId": str(uuid4()),
+        },
+    )
+    assert (await call(managed, "object"))["listPolicy"] == policy
+
+
 def draft(document):
     return {
         "catalogDigest": document["catalogDigest"],
@@ -86,6 +116,35 @@ def draft(document):
             }
         ],
     }
+
+
+async def test_catalog_links_only_current_tenant_enabled_object_page(managed):
+    await grant(managed[1], "system:role:field-policy-view")
+    async with managed[1]() as db:
+        for mid, tid, kind, route, code, status in [
+            (310, 0, "C", POLICY.route_name, None, "1"),
+            (311, 0, "F", None, POLICY.permission("list"), "1"),
+            (312, 1, "C", POLICY.route_name, None, "1"),
+            (313, 0, "C", "another_page", POLICY.permission("list"), "1"),
+            (314, 0, "C", POLICY.route_name, None, "2"),
+            (315, 0, "F", None, POLICY.permission("update"), "1"),
+            (316, 0, "M", POLICY.route_name, None, "1"),
+        ]:
+            await db.execute(
+                insert(Menu).values(
+                    menu_id=mid,
+                    tenant_id=tid,
+                    menu_name="same",
+                    status=status,
+                    menu_type=kind,
+                    route_name=route,
+                    permission=code,
+                )
+            )
+        await db.commit()
+    result = await call(managed, "catalog", {"cursor": "0", "limit": 100})
+    demo = next(o for o in result["objects"] if o["objectId"] == DEMO)
+    assert demo["menuEntries"] == [{"menuId": "310", "purpose": "read"}]
 
 
 async def test_read_requires_current_dedicated_authority_and_never_crosses_tenant(

@@ -295,7 +295,7 @@ def test_catalog_limits_are_checked_before_duplicate_collapse(api, setup):
     rejected(lambda: api.Catalog((obj,) * 65, ()), "AUTHORIZATION_PLAN_LIMIT_EXCEEDED")
     rejected(
         lambda: api.Catalog((replace(obj, fields=(obj.fields[0],) * 257),), ()),
-        "AUTHORIZATION_PLAN_LIMIT_EXCEEDED",
+        "FIELD_POLICY_INVALID",
     )
 
 

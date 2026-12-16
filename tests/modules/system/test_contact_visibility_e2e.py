@@ -467,7 +467,11 @@ async def test_existing_conversation_binding_survives_default_switch(
         await db.execute(
             update(Tenant)
             .where(Tenant.tenant_id == tenant_id)
-            .values(function_field_defaults=False, department_contact_defaults=False)
+            .values(
+                function_field_defaults=False,
+                department_contact_defaults=False,
+                role_field_save_enabled=False,
+            )
         )
     catalog = production_catalog()
     await activate_relations(
@@ -506,6 +510,7 @@ async def test_existing_conversation_binding_survives_default_switch(
         mutation()
         | {
             "confirmed": True,
+            "confirmEffectiveSave": True,
             "expectedVersion": review["headVersion"],
             "expectedEpoch": review["epoch"],
             "stamp": review["stamp"],
@@ -586,7 +591,7 @@ async def test_contact_reader_surfaces(
     await activate_relations(
         parameters, monkeypatch, tenant_id=tenant_id, catalog=catalog
     )
-    admin, activate, mutation, _, obj, _ = await role_editor(
+    admin, _, mutation, _, obj, _ = await role_editor(
         client, plain, tenant_id, role, catalog, monkeypatch
     )
     actor, model = await seed_chat(plain, tenant_id)
@@ -596,7 +601,6 @@ async def test_contact_reader_surfaces(
     await save_policy(
         admin, mutation, obj, read=[], sensitive=contacts if explicit else ()
     )
-    await activate()
     before = await backend_row(client)
     with subtests.test(surface="user list before hiding"):
         assert {k: before.get(k) for k in MASKS} == MASKS
@@ -623,16 +627,12 @@ async def test_contact_reader_surfaces(
         await save_policy(
             admin, mutation, obj, read=("user_phone",), sensitive=("user_email",)
         )
-        await activate()
         partial = await client.get("/ai/conversation/" + cid)
         assert partial.status_code == 200
         assert MASKS["userPhone"] not in partial.text
         assert MASKS["userEmail"] in partial.text and NICK in partial.text
-        before = await backend_row(client)
 
     await save_policy(admin, mutation, obj, read=contacts)
-    assert (await backend_row(client)) == before
-    await activate()
     after = await backend_row(client)
     assert MASKS.keys().isdisjoint(after)
     history = await client.get("/ai/conversation/" + cid)
@@ -666,7 +666,6 @@ async def test_contact_reader_surfaces(
             assert changed.rowcount == 1
             await db.commit()
     await save_policy(admin, mutation, obj, read=(*contacts, "nickname"))
-    await activate()
     history = await client.get("/ai/conversation/" + cid)
     assert history.status_code == 200, history.text
     with subtests.test(surface="own ordinary message after nickname revocation"):

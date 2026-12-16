@@ -16,19 +16,9 @@ from app.core.exceptions import AuthorizationException
 from app.modules.system.field_policy.documents import canonical_json
 from app.modules.system.field_policy.evaluator import project_user_values
 from app.modules.system.field_policy.query_plan import QueryDependency, UserQueryPlan
+from app.modules.system.field_policy.user.field_policy import EXPORT_COLUMNS
 from app.modules.system.schemas.user_transfer import FailedRow
 
-EXPORT_COLUMNS = (
-    ("user_name", "user_name"),
-    ("nickname", "nickname"),
-    ("user_email", "user_email"),
-    ("user_phone", "user_phone"),
-    ("dept_id", "departments"),
-    ("role_codes", "roles"),
-    ("user_gender", "user_gender"),
-    ("status", "status"),
-    ("create_time", "create_time"),
-)
 _EXPORT_HEADERS = dict(
     zip(
         (name for name, _ in EXPORT_COLUMNS),
@@ -177,10 +167,10 @@ def project_export(raw_rows, decisions):
     )
 
 
-def build_export_workbook(projection):
+def build_export_workbook(projection, *, title="users"):
     wb = Workbook()
     ws = wb.active
-    ws.title = "users"
+    ws.title = title
     for row in (projection.headers, *projection.rows):
         ws.append(list(row))
         # All values are data, even strings beginning with Excel formula syntax.

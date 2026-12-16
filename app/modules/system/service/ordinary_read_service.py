@@ -1,5 +1,7 @@
 """SQL query proofs and sparse DTO projection under a shared tenant barrier."""
 
+from dataclasses import replace
+
 from sqlalchemy import and_, case, false, func, or_, select
 
 from app.core.field_policy import (
@@ -20,6 +22,7 @@ from app.modules.system.field_policy.ordinary_catalog import (
     UPDATE,
     production_catalog,
 )
+from app.modules.system.field_policy.registry import MODULE_POLICIES
 from app.modules.system.models.data_scope_demo import DataScopeDemo
 from app.modules.system.models.dict_data import DictData
 from app.modules.system.models.dict_type import DictType
@@ -29,6 +32,7 @@ from app.modules.system.schemas.dict_type import DictTypeQuery
 from app.modules.system.service.data_scope_demo_service import data_scope_demo_service
 from app.modules.system.service.ordinary_field_context import (
     load_ordinary_context,
+    omittable_create_fields,
     read_coverage,
 )
 
@@ -84,7 +88,24 @@ async def read_ordinary(db, tx, *, tenant, actor_user_version, operation, query=
     for name, value in filters.items():
         if name in {"current", "size"}:
             continue
-        access = EQ if name == "status" else EXACT if action == "options" else CONTAINS
+        if object_id in MODULE_POLICIES:
+            field = catalog.fields.get(FieldRef(object_id, name))
+            accesses = (
+                [
+                    a
+                    for a in field.accesses
+                    if a.purpose == "management.query" and a.use == "filter"
+                ]
+                if field
+                else []
+            )
+            if len(accesses) != 1 or accesses[0] not in (CONTAINS, EQ):
+                raise denied()
+            access = accesses[0]
+        else:
+            access = (
+                EQ if name == "status" else EXACT if action == "options" else CONTAINS
+            )
         dependencies.append(FieldUse(FieldRef(object_id, name), access))
         predicates.append(
             table.c[name].contains(value, autoescape=True)
@@ -135,9 +156,11 @@ async def read_ordinary(db, tx, *, tenant, actor_user_version, operation, query=
         ).label(f.field_id)
         for f in fields
     ]
-    roles = tuple(scopes)
+    update_scopes = context.scope_sql(table, "update") if action == "list" else {}
+    projected_scopes = scopes | update_scopes
+    roles = tuple(projected_scopes)
     columns.extend(
-        case((scopes[r], True), else_=False).label(f"_role_{i}")
+        case((projected_scopes[r], True), else_=False).label(f"_role_{i}")
         for i, r in enumerate(roles)
     )
     statement = select(*columns).where(base, *predicates).order_by(*order)
@@ -152,17 +175,22 @@ async def read_ordinary(db, tx, *, tenant, actor_user_version, operation, query=
     limit(action != "options" or len(rows) <= 1000)
     records = []
     for row in rows:
+        matching = frozenset(r for i, r in enumerate(roles) if row[f"_role_{i}"])
         record = RecordContext(
             tenant.tenant_id,
             object_id,
             str(row[anchor]),
-            frozenset(r for i, r in enumerate(roles) if row[f"_role_{i}"]),
+            matching.intersection(scopes),
             context.permissions,
         )
         projected = context.output(record, row)
         if action == "list":
             projected["field_policy"] = {
-                "update": context.capabilities(record, "update", UPDATE)
+                "update": context.capabilities(
+                    replace(record, role_ids=matching.intersection(update_scopes)),
+                    "update",
+                    UPDATE,
+                )
             }
         records.append(projected)
     if action == "options":
@@ -191,8 +219,12 @@ async def read_ordinary(db, tx, *, tenant, actor_user_version, operation, query=
         proposed["dept_id"] = await data_scope_demo_service._get_primary_dept_id(
             db, context.actor.user_id, tenant=tenant
         )
-    creatable = context.capabilities(context.record(proposed), "create", CREATE)
-    required = {f.field_id for f in fields if CREATE in f.accesses}
+    creatable = context.capabilities(
+        context.record(proposed, operation="create"), "create", CREATE
+    )
+    required = {
+        f.field_id for f in fields if CREATE in f.accesses
+    } - omittable_create_fields(surface)
     meta = {
         "read": readable,
         "query": queryable,

@@ -102,7 +102,8 @@ async def test_export_actual_workbook_obeys_trusted_denies(
 ):
     factory, plain, tenant = import_sessions
 
-    async def limited_context(db, tx, *, tenant, version):
+    async def limited_context(db, tx, *, tenant, version, exporting):
+        assert exporting
         return await user_field_context.load(
             db,
             tx,
@@ -228,7 +229,8 @@ async def test_preview_source_rechecks_write_fields_even_with_same_epoch(
         reason="audit",
     )
 
-    async def denied_context(db, tx, *, tenant, version, _after_plan=False):
+    async def denied_context(db, tx, *, tenant, version, exporting, _after_plan=False):
+        assert not exporting
         return await user_field_context.load(
             db, tx, tenant=tenant, actor_user_version=version, grants=()
         )
@@ -253,7 +255,8 @@ async def test_export_filter_is_proved_before_it_can_hide_counterexamples(
 ):
     factory, plain, tenant = import_sessions
 
-    async def denied_context(db, tx, *, tenant, version):
+    async def denied_context(db, tx, *, tenant, version, exporting):
+        assert exporting
         return await user_field_context.load(
             db, tx, tenant=tenant, actor_user_version=version, grants=()
         )

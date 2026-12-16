@@ -181,6 +181,32 @@ async def business_read(db, actor, *, operation, tenant, query=None):
     )
 
 
+async def module_list_read(db, actor, *, policy, table, current, size):
+    identity = access_identity(actor)
+    await release_request_reads(db)
+    return await get_authorization_runtime().business.read_module(
+        tenant=identity.tenant,
+        actor_user_version=identity.user_version,
+        policy=policy,
+        table=table,
+        current=current,
+        size=size,
+    )
+
+
+async def module_xlsx_read(db, actor, *, policy, table, headers, title):
+    identity = access_identity(actor)
+    await release_request_reads(db)
+    return await get_authorization_runtime().business.export_module(
+        tenant=identity.tenant,
+        actor_user_version=identity.user_version,
+        policy=policy,
+        table=table,
+        headers=headers,
+        title=title,
+    )
+
+
 async def _login_audit(*, tenant_id, user_id, credentials, ip, user_agent, success):
     try:
         async with asyncio.timeout(2):

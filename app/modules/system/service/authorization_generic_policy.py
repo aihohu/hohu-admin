@@ -97,6 +97,14 @@ class GenericPolicyTransaction:
                 or self._generic["receipt"] != 1
             ):
                 raise _order_error()
+            if self._role_change is not None:
+                if (
+                    action != "publish"
+                    or tenant_id != self._role_change["tenant_id"]
+                    or self._role_change["published"]
+                ):
+                    raise _order_error()
+                self._role_change["published"] = True
         except BaseException:
             self._journal.fail()
             raise
@@ -154,8 +162,13 @@ class GenericPolicyTransaction:
                 Tenant.function_field_defaults == head["function_field_defaults"],
                 Tenant.department_contact_defaults
                 == head["department_contact_defaults"],
+                Tenant.role_field_save_enabled == head["role_field_save_enabled"],
             )
-            .values(function_field_defaults=True, department_contact_defaults=True)
+            .values(
+                function_field_defaults=True,
+                department_contact_defaults=True,
+                role_field_save_enabled=True,
+            )
             .returning(Tenant.tenant_id)
         )
         if changed.scalar_one_or_none() != tid:

@@ -4,14 +4,19 @@ from io import BytesIO
 
 import pytest
 from openpyxl import load_workbook
-from sqlalchemy import event, insert, select
+from sqlalchemy import delete, event, insert, select, update
 
 from app.core.authorization_plan import TenantLock
 from app.core.exceptions import BusinessException
+from app.core.field_policy import Grant
 from app.core.file_storage import LocalFileStorage
 from app.db.authorization_transfer_owner import TransferOwner
 from app.db.authorization_transfer_read_owner import TransferReadOwner
-from app.db.base import user_depts
+from app.db.base import role_menus, user_depts, user_roles
+from app.modules.system.field_policy.ordinary_catalog import production_catalog
+from app.modules.system.models.menu import Menu
+from app.modules.system.models.role import Role
+from app.modules.system.models.user import User
 from app.modules.system.models.user_transfer import UserExportTask
 from app.modules.system.schemas.user_transfer import UserExportTaskQuery
 from app.modules.system.service import user_export_service as exports
@@ -25,6 +30,219 @@ from tests.modules.system.test_authorization_import_candidate import (
     import_sessions as import_sessions,
 )
 from tests.modules.system.test_relation_field_writes import activate_relations
+
+
+async def _configure_export_roles(plain):
+    async with plain.begin() as db:
+        await db.execute(
+            update(Role)
+            .where(Role.role_id == 201)
+            .values(role_code="NARROW", data_scope="5")
+        )
+        await db.execute(update(Role).where(Role.role_id == 202).values(data_scope="1"))
+        await db.execute(
+            insert(user_roles).values(tenant_id=0, user_id=101, role_id=202)
+        )
+        for mid, code in ((411, "system:user:export"), (412, "system:user:list")):
+            await db.execute(
+                insert(Menu).values(
+                    tenant_id=0,
+                    menu_id=mid,
+                    menu_name=code,
+                    permission=code,
+                    menu_type="F",
+                    status="1",
+                )
+            )
+            for rid in (201, 202):
+                await db.execute(
+                    insert(role_menus).values(tenant_id=0, role_id=rid, menu_id=mid)
+                )
+
+
+async def _revoke_broad_role(plain, mid=411):
+    async with plain.begin() as db:
+        await db.execute(
+            delete(role_menus).where(
+                role_menus.c.role_id == 202, role_menus.c.menu_id == mid
+            )
+        )
+
+
+def _workbook(data):
+    book = load_workbook(BytesIO(data), read_only=True)
+    try:
+        return list(book.active.values)
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize("generic", [True, False])
+async def test_export_rechecks_each_roles_own_action_after_revocation(
+    import_sessions, monkeypatch, tmp_path, generic
+):
+    factory, plain, tenant = import_sessions
+    if generic:
+        await _activate_export_grants(factory, plain, monkeypatch, "system.user")
+    await _configure_export_roles(plain)
+    async with plain.begin() as db:
+        await db.execute(
+            insert(User).values(
+                tenant_id=0,
+                user_id=102,
+                user_name="outside",
+                hashed_password="fixture",
+                status="1",
+            )
+        )
+    owner = TransferOwner(factory, LocalFileStorage(tmp_path))
+
+    async def exported_names():
+        result = await owner.export(
+            tenant=tenant, actor_user_version=1, args={"reason": "scope check"}
+        )
+        header, *rows = _workbook(result.data)
+        return {row[header.index("账号")] for row in rows}
+
+    assert await exported_names() == {"importer", "outside"}
+    for mid in (411, 412):
+        await _revoke_broad_role(plain, mid)
+        assert await exported_names() == {"importer"}
+    with pytest.raises(BusinessException) as caught:
+        await owner.export(
+            tenant=tenant,
+            actor_user_version=1,
+            args={"reason": "exact targets", "user_names": ["outside"]},
+        )
+    assert caught.value.error_code == "AI_EXPORT_TARGETS_UNAVAILABLE"
+
+
+async def _activate_export_grants(factory, plain, monkeypatch, source, missing=()):
+    catalog = production_catalog()
+    await activate_relations(
+        (factory, plain),
+        monkeypatch,
+        catalog=catalog,
+        missing=missing,
+        extra_grants=tuple(
+            Grant(0, "202", ref, access)
+            for ref, field in catalog.fields.items()
+            if ref.object_id == source
+            for access in field.accesses
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "source,header,missing",
+    [
+        ("system.dept", "部门", ()),
+        ("system.role", "角色编码", (("system.role", "role_code", "read"),)),
+    ],
+)
+async def test_export_source_requires_its_own_export_role_even_for_visible_user(
+    import_sessions, monkeypatch, tmp_path, source, header, missing
+):
+    factory, plain, tenant = import_sessions
+    await _activate_export_grants(factory, plain, monkeypatch, source, missing)
+    await _configure_export_roles(plain)
+    async with plain.begin() as db:
+        await db.execute(
+            insert(user_depts).values(
+                tenant_id=0, user_id=101, dept_id=301, is_primary="1"
+            )
+        )
+    owner = TransferOwner(factory, LocalFileStorage(tmp_path))
+    kwargs = {"tenant": tenant, "actor_user_version": 1}
+    old = await owner.export(**kwargs, args={"reason": "before"})
+    headers, row = _workbook(old.data)
+    assert row[headers.index(header)]
+    download = dict(
+        **kwargs, kind="export", identifier=old.resource_id, administrative=True
+    )
+    assert (await owner.download(**download))[0] == old.data
+    await _revoke_broad_role(plain)
+    with pytest.raises(BusinessException) as caught:
+        await owner.download(**download)
+    assert caught.value.error_code == "FIELD_TRANSFER_REGENERATE_REQUIRED"
+    current = await owner.export(**kwargs, args={"reason": "after"})
+    headers, row = _workbook(current.data)
+    assert row[headers.index("账号")] == "importer"
+    assert header not in headers
+    async with plain() as db:
+        task = await db.scalar(
+            select(UserExportTask).where(
+                UserExportTask.export_id == current.resource_id
+            )
+        )
+        assert task.filter_snapshot["accessible_dept_ids"] == []
+    async with plain.begin() as db:
+        await db.execute(
+            insert(role_menus).values(tenant_id=0, role_id=202, menu_id=411)
+        )
+    assert (await owner.download(**download))[0] == old.data
+
+
+async def test_legacy_export_without_row_proof_is_not_released_after_narrowing(
+    import_sessions, tmp_path
+):
+    factory, plain, tenant = import_sessions
+    await _configure_export_roles(plain)
+    owner = TransferOwner(factory, LocalFileStorage(tmp_path))
+    result = await owner.export(
+        tenant=tenant, actor_user_version=1, args={"reason": "legacy"}
+    )
+    async with plain.begin() as db:
+        await db.execute(
+            update(UserExportTask)
+            .where(UserExportTask.export_id == result.resource_id)
+            .values(field_lineage=None)
+        )
+    await _revoke_broad_role(plain)
+    with pytest.raises(BusinessException) as caught:
+        await owner.download(
+            tenant=tenant,
+            actor_user_version=1,
+            administrative=True,
+            kind="export",
+            identifier=result.resource_id,
+        )
+    assert caught.value.error_code == "FIELD_TRANSFER_REGENERATE_REQUIRED"
+
+
+async def test_export_filter_cannot_borrow_query_right_from_list_only_role(
+    import_sessions, monkeypatch, tmp_path
+):
+    factory, plain, tenant = import_sessions
+    await _activate_export_grants(
+        factory,
+        plain,
+        monkeypatch,
+        "system.user",
+        (("system.user", "user_name", "contains"),),
+    )
+    await _configure_export_roles(plain)
+    owner = TransferOwner(factory, LocalFileStorage(tmp_path))
+    kwargs = {
+        "tenant": tenant,
+        "actor_user_version": 1,
+        "args": {"reason": "filter", "user_name": "import"},
+    }
+    result = await owner.export(**kwargs)
+    assert len(_workbook(result.data)) == 2
+    await _revoke_broad_role(plain)
+    with pytest.raises(BusinessException) as caught:
+        await owner.download(
+            tenant=tenant,
+            actor_user_version=1,
+            administrative=True,
+            kind="export",
+            identifier=result.resource_id,
+        )
+    assert caught.value.error_code == "FIELD_QUERY_DENIED"
+    with pytest.raises(BusinessException) as caught:
+        await owner.export(**kwargs)
+    assert caught.value.error_code == "FIELD_QUERY_DENIED"
 
 
 async def test_generic_transfer_context_and_export_use_current_manifest(

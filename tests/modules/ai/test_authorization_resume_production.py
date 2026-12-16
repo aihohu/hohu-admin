@@ -124,7 +124,13 @@ async def test_jwt_resume_observes_file_completion_once(preview_case, monkeypatc
             "user.export", {"reason": "resume regression"}, preview.deps
         )
         assert result.ok and len(confirmations) == len(exports) == len(calls) == 1
+        projection = resume.result_projection_service
+        issue = AsyncMock(wraps=projection.issue_download_token)
+        monkeypatch.setattr(projection, "issue_download_token", issue)
         await resume_http(replace(case, confirmation_id=confirmations[0]), monkeypatch)
+        assert [call.kwargs["resource_id"] for call in issue.await_args_list] == [
+            str(exports[0])
+        ]
         assert len(calls) == 1
     finally:
         async with FixtureSessionLocal() as db, db.begin():

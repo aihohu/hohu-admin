@@ -37,6 +37,7 @@ from app.modules.system.constants import (
     ExportTaskStatus,
 )
 from app.modules.system.models.dept import Dept
+from app.modules.system.models.menu import Menu
 from app.modules.system.models.operation_log import SysOperationLog
 from app.modules.system.models.role import Role
 from app.modules.system.models.user import User
@@ -71,6 +72,17 @@ def _make_dept(
         ancestors=ancestors,
         dept_name=name,
         order_num=0,
+        status="1",
+    )
+
+
+def _export_menu(menu_id: int) -> Menu:
+    return Menu(
+        tenant_id=TENANT.tenant_id,
+        menu_id=menu_id,
+        menu_name="HR export",
+        menu_type="F",
+        permission="system:user:export",
         status="1",
     )
 
@@ -344,6 +356,7 @@ class TestExportTaskAudit:
         hr_role = _make_role(
             5303, "QA_R_HR_EXP", "QA-HR-EXP", data_scope=DATA_SCOPE_DEPT
         )
+        hr_role.menus = [_export_menu(5304)]
         operator = _make_user(6301, "QA_EXP_HR", [hr_role], [own_dept])
         db_session.add_all([own_dept, other_dept, hr_role, operator])
         await db_session.flush()
@@ -518,6 +531,7 @@ class TestDataScope:
         own_dept = _make_dept(5801, "QA-Exp-Own-D")
         other_dept = _make_dept(5802, "QA-Exp-Other-D")
         hr_role = _make_role(5803, "QA_R_HR_D", "QA-HR-D", data_scope=DATA_SCOPE_DEPT)
+        hr_role.menus = [_export_menu(5804)]
         operator = _make_user(6801, "QA_EXP_HR_D", [hr_role], [own_dept])
         own_user = _make_user(6802, "QA_IN_OWN", [hr_role], [own_dept])
         other_user = _make_user(6803, "QA_IN_OTHER", [hr_role], [other_dept])

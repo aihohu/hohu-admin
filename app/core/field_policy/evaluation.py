@@ -118,9 +118,9 @@ class Decision:
     mask_id: str | None = None
 
 
-def _decision(catalog, rules, context, action, ref, access):
+def _decision(catalog, rules, context, uses, caps, ref, access):
     field = catalog.fields[ref]
-    if FieldUse(ref, access) not in action.uses:
+    if FieldUse(ref, access) not in uses:
         return Decision()
     if field.structural and access.operation in READS:
         level = "plain"
@@ -136,12 +136,18 @@ def _decision(catalog, rules, context, action, ref, access):
         level = max((g.level for g in matched), key=LEVELS.__getitem__)
     if access.operation in READS:
         level = min(
-            (level, field.read_cap, dict(action.read_caps).get(ref, "plain")),
+            (level, field.read_cap, caps.get(ref, "plain")),
             key=LEVELS.__getitem__,
         )
         if access.operation == "export":
             source = _decision(
-                catalog, rules, context, action, ref, Access("read", "management.read")
+                catalog,
+                rules,
+                context,
+                uses,
+                caps,
+                ref,
+                Access("read", "management.read"),
             )
             level = min((level, source.level), key=LEVELS.__getitem__)
     return Decision(
@@ -151,6 +157,7 @@ def _decision(catalog, rules, context, action, ref, access):
 
 def resolve_fields(catalog, rules, context, action_id, access):
     action = action_context(catalog, rules, context, action_id)
+    uses, caps = set(action.uses), dict(action.read_caps)
     require(type(access) is Access)
     require(
         any(
@@ -164,7 +171,8 @@ def resolve_fields(catalog, rules, context, action_id, access):
                 catalog,
                 rules,
                 context,
-                action,
+                uses,
+                caps,
                 FieldRef(context.object_id, f.field_id),
                 access,
             )
@@ -179,7 +187,7 @@ def normalize_paths(catalog, object_id, paths):
         and type(object_id) is str
         and object_id in catalog.objects
     )
-    sequence(paths, 256, str)
+    sequence(paths, len(catalog.objects[object_id].fields), str)
     result = []
     for path in paths:
         require((object_id, path) in catalog.aliases)
@@ -293,8 +301,8 @@ def _mask(value, mask_id):
 def project(catalog, rules, context, action_id, access, values):
     require(type(access) is Access and access.operation in READS)
     require(type(values) in (dict, MappingProxyType))
-    limit(len(values) <= 256)
-    sequence(tuple(values), 256, str)
+    require(context.object_id in catalog.objects)
+    sequence(tuple(values), len(catalog.objects[context.object_id].fields), str)
     require(all(FieldRef(context.object_id, key) in catalog.fields for key in values))
     decisions = resolve_fields(catalog, rules, context, action_id, access)
     budget, result = _PayloadBudget(), {}

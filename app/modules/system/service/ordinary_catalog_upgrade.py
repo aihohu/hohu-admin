@@ -7,13 +7,13 @@ rules, and all old previews/manifests become stale. No new grant is invented.
 import asyncio
 from datetime import datetime
 
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import insert, select, update
 
 from app.core.authorization_maintenance import require_maintenance
 from app.core.field_policy import Catalog
 from app.core.field_policy.contracts import canonical, require
 from app.core.field_policy.documents import digest
-from app.core.id_generator import next_id
+from app.core.field_policy.qualification import read_server_qualification
 from app.modules.system.field_policy.control_catalog import control_catalog
 from app.modules.system.field_policy.delivery_catalog import (
     DELIVERY_CATALOG_REVISION,
@@ -30,12 +30,17 @@ from app.modules.system.field_policy.transfer_catalog import transfer_catalog
 from app.modules.system.models.field_policy import FieldPolicyBinding as Binding
 from app.modules.system.models.field_policy import FieldPolicyHead as Head
 from app.modules.system.models.field_policy import FieldPolicyObjectState as ObjectState
-from app.modules.system.models.field_policy import FieldPolicyRevision as Revision
 from app.modules.system.models.tenant import Tenant
 from app.modules.system.models.user_field_policy import (
     UserFieldPolicyGlobalGuard as Guard,
 )
 from app.modules.system.models.user_field_policy import UserFieldPolicyState as Barrier
+from app.modules.system.service.active_catalog_extension import (
+    MODULE_BASE,
+    copy_revision,
+    extension_source,
+    translate_active,
+)
 from app.modules.system.service.authorization_read_budget import (
     bounded_maintenance_reads,
 )
@@ -52,9 +57,12 @@ from app.modules.system.service.generic_field_policy_state import read_manifest
 
 async def prepare_catalog(db, *, fence, source_build):
     require_maintenance(fence, "migration")
+    proof = read_server_qualification(catalog=production_catalog())
     with bounded_maintenance_reads(db, fence):
         async with asyncio.timeout(25), db.begin_nested():
-            return await _prepare_catalog(db, fence=fence, source_build=source_build)
+            return await _prepare_catalog(
+                db, fence=fence, source_build=source_build, proof=proof
+            )
 
 
 async def _verify_current_catalog(db, *, fence, catalog, heads, barriers):
@@ -161,7 +169,7 @@ async def _verify_current_catalog(db, *, fence, catalog, heads, barriers):
             )
 
 
-async def _prepare_catalog(db, *, fence, source_build):
+async def _prepare_catalog(db, *, fence, source_build, proof):
     evidence = require_maintenance(fence, "migration")
     require(evidence.build_sha == source_build)
     catalog, old = production_catalog(), Catalog((user_compat_object(),), ())
@@ -214,14 +222,26 @@ async def _prepare_catalog(db, *, fence, source_build):
             "changedTenants": [],
             "revisions": [],
         }
-    require(
-        all(
-            r["mode"] in {"legacy", "ready"}
-            and not r["ever_enforced"]
-            and r["active_manifest_digest"] is None
-            for r in barriers
+    extension = heads and {r["catalog_digest"] for r in heads} == {MODULE_BASE}
+    if extension:
+        source = await extension_source(db, catalog)
+        sources[source.digest] = source
+        require({r["tenant_id"] for r in heads} == tenants)
+        await _verify_current_catalog(
+            db, fence=fence, catalog=source, heads=heads, barriers=barriers
         )
-    )
+        if any(head["ever_enforced"] for head in heads):
+            require(proof is not None)
+            proof.verify(catalog, source_build)
+    else:
+        require(
+            all(
+                r["mode"] in {"legacy", "ready"}
+                and not r["ever_enforced"]
+                and r["active_manifest_digest"] is None
+                for r in barriers
+            )
+        )
     if not heads:
         return await migrate_legacy(
             db,
@@ -236,9 +256,14 @@ async def _prepare_catalog(db, *, fence, source_build):
     require(
         all(
             r["catalog_digest"] in sources
-            and not r["ever_enforced"]
-            and r["rollout_state"] == "preparing"
-            and r["active_manifest_id"] is None
+            and (
+                extension
+                or (
+                    not r["ever_enforced"]
+                    and r["rollout_state"] == "preparing"
+                    and r["active_manifest_id"] is None
+                )
+            )
             for r in heads
         )
     )
@@ -251,7 +276,8 @@ async def _prepare_catalog(db, *, fence, source_build):
         await service._catalog(db, source)
         objects = await service._objects(db, tid, source)
         require(
-            all(
+            extension
+            or all(
                 obj["mode"] in {"legacy", "ready"}
                 and not obj["ever_enforced"]
                 and obj["active_object_digest"] is None
@@ -297,42 +323,11 @@ async def _prepare_catalog(db, *, fence, source_build):
                     tenant_id=tid, object_id=object_id, catalog_digest=catalog.digest
                 )
             )
+        copied = {}
         for binding in bindings:
-            old_revision = (
-                (
-                    await db.execute(
-                        select(Revision.__table__).where(
-                            Revision.tenant_id == tid,
-                            Revision.revision_id == binding["revision_id"],
-                        )
-                    )
-                )
-                .mappings()
-                .one()
-            )
-            revision_no = await db.scalar(
-                select(func.max(Revision.revision_no)).where(
-                    Revision.tenant_id == tid,
-                    Revision.role_id == binding["role_id"],
-                    Revision.object_id == binding["object_id"],
-                )
-            )
-            new_id = next_id()
-            await db.execute(
-                insert(Revision).values(
-                    revision_id=new_id,
-                    tenant_id=tid,
-                    role_id=binding["role_id"],
-                    object_id=binding["object_id"],
-                    revision_no=revision_no + 1,
-                    catalog_digest=catalog.digest,
-                    rules=binding["rules"],
-                    rules_digest=binding["rules_digest"],
-                    source_digest=binding["rules_digest"],
-                    template_revision="catalog-upgrade/" + str(binding["revision_id"]),
-                    actor_user_id=old_revision["actor_user_id"],
-                )
-            )
+            old_id = binding["revision_id"]
+            new_id = await copy_revision(db, tid, old_id, catalog)
+            copied[old_id] = new_id
             await db.execute(
                 update(Binding)
                 .where(
@@ -344,9 +339,13 @@ async def _prepare_catalog(db, *, fence, source_build):
                     revision_id=new_id, binding_version=binding["binding_version"] + 1
                 )
             )
-            mappings.append(
-                {"oldRevision": str(binding["revision_id"]), "newRevision": str(new_id)}
-            )
+        active, mirror = {}, {}
+        if head["ever_enforced"]:
+            active, mirror = await translate_active(db, head, source, catalog, copied)
+        mappings.extend(
+            {"oldRevision": str(old_id), "newRevision": str(new_id)}
+            for old_id, new_id in copied.items()
+        )
         await db.execute(
             update(Head)
             .where(Head.tenant_id == tid)
@@ -355,15 +354,19 @@ async def _prepare_catalog(db, *, fence, source_build):
                 head_version=head["head_version"] + 1,
                 candidate_manifest_id=None,
                 candidate_manifest_digest=None,
+                **active,
                 **READY_FIELDS,
             )
         )
         await db.execute(
             update(Barrier)
             .where(Barrier.tenant_id == tid)
-            .values(epoch=Barrier.epoch + 1)
+            .values(epoch=Barrier.epoch + 1, **mirror)
         )
         changed.append(str(tid))
+    require_maintenance(fence, "migration")
+    if extension and any(head["ever_enforced"] for head in heads):
+        proof.verify(catalog, source_build)
     return {
         "catalogDigest": catalog.digest,
         "sourceCatalogDigest": next(iter(source_digests)),

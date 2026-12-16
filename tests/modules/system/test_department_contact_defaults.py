@@ -223,7 +223,7 @@ async def test_legacy_department_contact_editor(
 async def test_department_default_hide(
     tenant_id, parameters, parameter_http, monkeypatch
 ):
-    client, admin, activate, mutation, role = await setup_department(
+    client, admin, _, mutation, role = await setup_department(
         tenant_id, parameters, parameter_http, monkeypatch
     )
     path = f"/dept/{9700 + tenant_id}"
@@ -282,6 +282,33 @@ async def test_department_default_hide(
     )
     obj = f"/roles/{role}/objects/system.dept"
     document = await admin(obj)
+    async with parameter_http[1]() as db:
+        expected_menu_ids = {
+            purpose: [
+                str(mid)
+                for mid in await db.scalars(
+                    select(Menu.menu_id)
+                    .where(
+                        Menu.tenant_id == tenant_id,
+                        Menu.permission == permission,
+                        Menu.status == "1",
+                    )
+                    .order_by(Menu.menu_id)
+                )
+            ]
+            for purpose, permission in (
+                ("read", "system:dept:list"),
+                ("create", "system:dept:add"),
+                ("update", "system:dept:edit"),
+            )
+        }
+    assert all(expected_menu_ids.values())
+    assert document["actionMenuIds"] == expected_menu_ids
+    assert document["ruleFields"] == {
+        "read": ["email", "phone"],
+        "create": ["email", "phone"],
+        "update": ["email", "phone"],
+    }
     rules = document["rules"]
     contact = next(
         r
@@ -320,8 +347,6 @@ async def test_department_default_hide(
         obj + "/revisions",
         draft | mutation() | {"previewDigest": preview["previewDigest"]},
     )
-    assert await read() == before
-    await activate()
     after = await read()
     assert after == {key: value for key, value in before.items() if key != "phone"}
     email_update = await client.put(path, json={"email": "newcontact@example.test"})
@@ -364,7 +389,7 @@ async def test_existing_tenant_preview(
         await db.execute(
             update(Tenant)
             .where(Tenant.tenant_id == tenant_id)
-            .values(department_contact_defaults=False)
+            .values(department_contact_defaults=False, role_field_save_enabled=False)
         )
         await db.commit()
     before = await admin("/manifests/current")
@@ -465,7 +490,11 @@ async def test_confirm_tenant_defaults(
         await db.execute(
             update(Tenant)
             .where(Tenant.tenant_id.in_((0, 1)))
-            .values(function_field_defaults=False, department_contact_defaults=False)
+            .values(
+                function_field_defaults=False,
+                department_contact_defaults=False,
+                role_field_save_enabled=False,
+            )
         )
     base = "/system/field-policy"
     path = f"/dept/{9700 + tenant_id}"
@@ -528,6 +557,8 @@ async def test_confirm_tenant_defaults(
         expectedEpoch=page["epoch"],
     )
     assert (await confirmed(body | {"confirmed": False})).status_code == 422
+    assert (await confirmed(body)).status_code == 409
+    body["confirmEffectiveSave"] = True
     assert (await client.post(base + "/defaults/confirm", json=body)).status_code == 403
     assert (await confirmed(body | {"review": body["review"] + "x"})).status_code == 409
     for tenant, actor in ((1 - tid, 2001 + tid), (tid, 2002 + tid)):
@@ -576,13 +607,16 @@ async def test_confirm_tenant_defaults(
     assert (await confirmed(body | {"reason": "changed request"})).status_code == 409
     assert (await confirmed(body | mutation())).status_code == 409
     after = await admin("/manifests/current")
+    assert after["roleFieldSaveEnabled"] is True
     assert after["activeManifestDigest"] == state["activeManifestDigest"]
     assert after["candidateManifestDigest"] == state["candidateManifestDigest"]
     assert (await client.get(path)).json()["data"]["phone"] == "139****9751"
     async with parameter_http[1]() as db:
         other = await db.get(Tenant, 1 - tid)
         assert (
-            not other.function_field_defaults and not other.department_contact_defaults
+            not other.function_field_defaults
+            and not other.department_contact_defaults
+            and not other.role_field_save_enabled
         )
         audit = (
             await db.scalars(

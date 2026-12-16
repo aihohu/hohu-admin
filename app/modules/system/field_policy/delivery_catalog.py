@@ -13,6 +13,7 @@ from app.core.field_policy import (
     FieldUse,
     ObjectSpec,
 )
+from app.modules.system.field_policy.registry import compile_module_policies
 from app.modules.system.field_policy.transfer_catalog import READ, transfer_catalog
 
 CHAT_DEFAULT_OBJECTS = {
@@ -362,6 +363,7 @@ def user_list_catalog():
 
 @lru_cache(maxsize=1)
 def delivery_catalog():
+
     base = user_list_catalog()
     actions = dict(base.actions)
     publish = actions["config.publish"]
@@ -370,4 +372,4 @@ def delivery_catalog():
         uses=tuple(use for use in publish.uses if use.access == READ),
         permission_codes=("system:config:publish",),
     )
-    return Catalog(tuple(base.objects.values()), tuple(actions.values()))
+    return compile_module_policies(base.objects, actions)

@@ -5,7 +5,12 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 
 from app.core.config import settings
-from app.core.exceptions import BusinessException
+from app.core.exceptions import (
+    AuthorizationException,
+    BusinessException,
+    NotFoundException,
+)
+from app.core.field_policy import Access
 from app.core.field_policy.contracts import canonical, primitive
 from app.core.field_policy.documents import (
     catalog_parts,
@@ -14,6 +19,7 @@ from app.core.field_policy.documents import (
     rule_key,
     rules_document,
 )
+from app.core.rbac import is_super_admin
 from app.db.base import role_menus
 from app.modules.auth.permission_collect import collect_user_permission_codes
 from app.modules.system.field_policy.department_defaults import (
@@ -21,17 +27,29 @@ from app.modules.system.field_policy.department_defaults import (
     DEPT,
     cap_contact,
     department_grants,
-    department_revision_rules,
+    function_allows,
 )
+from app.modules.system.field_policy.dept import field_policy as dept
 from app.modules.system.field_policy.management_preview import (
     issue_preview,
     verify_preview,
 )
+from app.modules.system.field_policy.registry import (
+    MODULE_POLICIES,
+    ROLE_CONFIGURABLE_OBJECTS,
+    role_menu_routes,
+)
+from app.modules.system.field_policy.user import field_policy as user_policy
 from app.modules.system.field_policy.user_list_policy import (
     CONTACTS,
     DEFAULT,
+    MODE_OBJECTS,
+    editor_accesses,
     editor_defaults,
     load_policy_rules,
+    module_default_policy,
+    object_uses,
+    role_revision_rules,
     with_contact_defaults,
 )
 from app.modules.system.models.menu import Menu
@@ -46,8 +64,26 @@ from app.modules.system.service.defaults_preview import defaults_preview
 from app.modules.system.service.generic_field_policy_service import (
     generic_field_policy_service as policies,
 )
+from app.modules.system.service.role_management_service import role_management_service
 
-ROLE_CONFIGURABLE_OBJECTS = frozenset({"system.user", "system.data_scope_demo", DEPT})
+
+async def editor_menu_entries(db, tenant_id):
+    """Resolve each role-field entry to its enabled business page in this tenant."""
+    pages = role_menu_routes()
+    entries = {object_id: [] for object_id in pages.values()}
+    rows = await db.execute(
+        select(Menu.menu_id, Menu.route_name)
+        .where(
+            Menu.tenant_id == tenant_id,
+            Menu.status == "1",
+            Menu.menu_type == "C",
+            Menu.route_name.in_(pages),
+        )
+        .order_by(Menu.menu_id)
+    )
+    for menu_id, route in rows:
+        entries[pages[route]].append({"menu_id": menu_id, "purpose": "read"})
+    return entries
 
 
 def forbidden():
@@ -74,8 +110,10 @@ def wire(value, name=""):
     return value
 
 
-def field_metadata(field, *, masked_only=False):
+def field_metadata(field, accesses, *, masked_only=False, label_key=None):
     result = primitive(field)
+    if label_key:
+        result["label_key"] = label_key
     result["bulk_eligible"] = not field.structural and field.field_id not in {
         "password",
         "hashed_password",
@@ -83,7 +121,11 @@ def field_metadata(field, *, masked_only=False):
         "tenant_id",
     }
     result["choices"] = []
+    result["accesses"] = []
     for access in field.accesses:
+        if access not in accesses:
+            continue
+        result["accesses"].append(primitive(access))
         # These recommendations are deliberately conservative; sensitive query is opt-in.
         safe = not field.structural and (
             access.operation == "read"
@@ -110,7 +152,7 @@ def field_metadata(field, *, masked_only=False):
     return result
 
 
-async def snapshot(db, tx, tenant, catalog, *, include_bindings=True):
+async def snapshot(db, tx, tenant, catalog, *, include_bindings=True, role_ids=None):
     tx.assert_barrier(tenant.tenant_id)
     await policies._catalog(db, catalog)
     head = dict(await policies._head(db, tenant.tenant_id))
@@ -118,7 +160,7 @@ async def snapshot(db, tx, tenant, catalog, *, include_bindings=True):
         dict(row) for row in await policies._objects(db, tenant.tenant_id, catalog)
     ]
     bindings = (
-        await policies._bindings(db, tenant.tenant_id, catalog)
+        await policies._bindings(db, tenant.tenant_id, catalog, role_ids=role_ids)
         if include_bindings
         else ()
     )
@@ -205,11 +247,7 @@ def canonical_draft(
         return rules
     policy = {k: v for k, v in policy.items() if v is not None}
     policy.update(
-        {
-            p: sorted(policy[p])
-            for p in ("read", "query", "create", "update")
-            if p in policy
-        }
+        {p: sorted(policy[p]) for p in object_uses(catalog, object_id) if p in policy}
     )
     if "sensitive" in policy:
         policy["sensitive"] = {
@@ -218,7 +256,9 @@ def canonical_draft(
             if names is not None
         }
     if contact_defaults:
-        policy = with_contact_defaults(policy)
+        policy = with_contact_defaults(
+            policy, CONTACTS.intersection(object_uses(catalog, object_id)["read"])
+        )
     document = {"list_policy": policy, "rules": rules}
     load_policy_rules(
         catalog,
@@ -277,28 +317,23 @@ def differences(before, after):
     return result[:20], len(result) > 20, len(result)
 
 
-async def user_list_editor(
-    db, tx, tenant, catalog, role_id, rules, list_policy, head, objects
-):
-    object_id = "system.user"
-    codes = {
-        "read": "system:user:list",
-        "query": "system:user:list",
-        "create": "system:user:add",
-        "update": "system:user:edit",
-    }
+async def editor_role_functions(db, tenant, role_id, codes, extra_codes=()):
     menus = (
         await db.execute(
-            select(Menu.menu_id, Menu.permission)
+            select(Menu.menu_id, Menu.permission, Menu.status)
             .where(
                 Menu.tenant_id == tenant.tenant_id,
-                Menu.permission.in_(set(codes.values())),
+                Menu.permission.in_(set(codes.values()) | set(extra_codes)),
             )
             .order_by(Menu.menu_id)
         )
     ).all()
     action_menus = {
-        key: [str(mid) for mid, code in menus if code == permission]
+        key: [
+            str(mid)
+            for mid, code, status in menus
+            if code == permission and status == "1"
+        ]
         for key, permission in codes.items()
     }
     role = (
@@ -313,15 +348,78 @@ async def user_list_editor(
             select(role_menus.c.menu_id).where(
                 role_menus.c.tenant_id == tenant.tenant_id,
                 role_menus.c.role_id == role_id,
-                role_menus.c.menu_id.in_([mid for mid, _ in menus]),
+                role_menus.c.menu_id.in_([mid for mid, _, _ in menus]),
             )
         )
     )
+    assigned_codes = (
+        {code for mid, code, status in menus if mid in assigned and status == "1"}
+        if role.status == "1"
+        else set()
+    )
+    return (
+        action_menus,
+        assigned_codes,
+        role.status == "1" and role.role_code == "R_SUPER",
+        role.status == "1",
+        {
+            code: [
+                str(mid)
+                for mid, permission, status in menus
+                if permission == code and status == "1"
+            ]
+            for code in extra_codes
+        },
+    )
+
+
+async def object_mode_editor(
+    db, tx, tenant, catalog, role_id, object_id, rules, list_policy, head, objects
+):
+    uses = object_uses(catalog, object_id)
+    if policy := MODULE_POLICIES.get(object_id):
+        codes = {p: policy.permission(op) for p, op in policy.purpose_actions().items()}
+    else:
+        codes = {p: user_policy.PERMISSION_CODES[p] for p in uses}
+    user = object_id == "system.user"
+    (
+        action_menus,
+        assigned,
+        super_role,
+        enabled,
+        dependencies,
+    ) = await editor_role_functions(
+        db,
+        tenant,
+        role_id,
+        codes,
+        user_policy.IMPORT_REQUIREMENTS | {user_policy.ROLE_ASSIGNMENT_PERMISSION}
+        if user
+        else (),
+    )
     allowed = {
-        purpose: role.status == "1"
-        and (role.role_code == "R_SUPER" or any(int(mid) in assigned for mid in ids))
-        for purpose, ids in action_menus.items()
+        purpose: super_role or code in assigned for purpose, code in codes.items()
     }
+    requirements = {p: [] if super_role else [ids] for p, ids in action_menus.items()}
+    relation_requirements = {}
+    unavailable = {}
+    if user:
+        # The import owner requires explicit permission codes even for R_SUPER.
+        import_granted = user_policy.IMPORT_REQUIREMENTS <= assigned
+        for purpose in uses:
+            if purpose.startswith("import_"):
+                allowed[purpose] = import_granted
+                requirements[purpose] = [
+                    dependencies[code]
+                    for code in sorted(user_policy.IMPORT_REQUIREMENTS)
+                ]
+        relation_requirements = {
+            "import_relations": {
+                "roles": dependencies[user_policy.ROLE_ASSIGNMENT_PERMISSION]
+            }
+        }
+        if user_policy.ROLE_ASSIGNMENT_PERMISSION not in assigned:
+            unavailable["import_relations"] = ["roles"]
     active = None
     if (
         head["active_manifest_id"] is not None
@@ -337,7 +435,7 @@ async def user_list_editor(
                     catalog=catalog,
                     object_id=object_id,
                     role_ids=(str(role_id),),
-                    list_defaults=True,
+                    list_defaults=object_id == "system.user",
                 )
                 if any(allowed.values())
                 else ()
@@ -346,19 +444,44 @@ async def user_list_editor(
             if exc.error_code != "FIELD_POLICY_UNAVAILABLE":
                 raise
             # A missing active proof disables copy; repair can still edit the candidate.
-    details = editor_defaults(rules, active, tenant.tenant_id, role_id)
+    details = editor_defaults(
+        rules, active, tenant.tenant_id, role_id, uses=uses, object_id=object_id
+    )
     if details["copy_fields"] is not None:
         for purpose, granted in allowed.items():
             if not granted:
                 details["copy_fields"][purpose] = []
+            elif blocked := unavailable.get(purpose):
+                details["copy_fields"][purpose] = [
+                    name
+                    for name in details["copy_fields"][purpose]
+                    if name not in blocked
+                ]
     return {
+        **(
+            {
+                "masked_fields": {
+                    p: sorted(names & uses[p].keys())
+                    for p, names in user_policy.MASKED_FIELDS.items()
+                    if p in uses
+                }
+            }
+            if user
+            else {}
+        ),
         "list_policy": list_policy,
         "default_masked_read": sorted(CONTACTS)
-        if head["function_field_defaults"]
+        if object_id == "system.user" and head["function_field_defaults"]
         else [],
         "list_menu_ids": action_menus["read"],
         "action_menu_ids": action_menus,
         "list_action_granted": allowed["read"],
+        "action_grants": allowed,
+        "menu_requirements": requirements
+        if enabled
+        else {p: [[]] for p in requirements},
+        "field_menu_requirements": relation_requirements,
+        "unavailable_fields": unavailable,
         **details,
     }
 
@@ -376,12 +499,53 @@ async def prepare_management(
     object_id=None,
     manifest_id=None,
     qualification=None,
+    role_entry=False,
+    require_direct=False,
 ):
     """Return a detached DTO or a command for the existing complete lock planner."""
     payload = parse_management(operation, payload)
     canonical(payload, 524288)
+    head, objects, bindings, g_epoch, b_epoch = await snapshot(
+        db,
+        tx,
+        tenant,
+        catalog,
+        include_bindings=operation
+        not in {"defaults-preview", "catalog", "roles", "receipt"},
+        role_ids=(role_id,) if role_id is not None else None,
+    )
+    super_role = is_super_admin(actor)
+    direct = (
+        role_entry
+        and head["role_field_save_enabled"]
+        and head["rollout_state"] == "enforcing"
+    )
+    if (require_direct or not super_role) and not direct:
+        raise forbidden()
+    if direct and role_id is not None and not super_role:
+        try:
+            await role_management_service.authorize_role_projection(
+                db, actor_user_id=tenant.actor_user_id, role_id=role_id, tenant=tenant
+            )
+        except (AuthorizationException, NotFoundException):
+            raise forbidden() from None
+    if (
+        direct
+        and operation in {"preview", "publish"}
+        and not any(
+            row["object_id"] == object_id and row["mode"] == "enforcing"
+            for row in objects
+        )
+    ):
+        raise forbidden()
     context = None
-    if operation in {"roles", "object", "preview", "publish", "defaults-preview"}:
+    if super_role and operation in {
+        "roles",
+        "object",
+        "preview",
+        "publish",
+        "defaults-preview",
+    }:
         from app.modules.system.service.relation_read_context import (  # noqa: PLC0415
             load_relation_read_context,
         )
@@ -411,7 +575,7 @@ async def prepare_management(
             object_id not in catalog.objects
             or catalog.objects[object_id].domain_kind != "tenant"
             or (
-                operation in {"preview", "publish"}
+                (operation in {"preview", "publish"} or not super_role)
                 and object_id not in ROLE_CONFIGURABLE_OBJECTS
             )
         ):
@@ -435,8 +599,22 @@ async def prepare_management(
                 ),
             )
     if operation == "defaults-confirm":
+        if (
+            not head["role_field_save_enabled"]
+            and not payload["confirm_effective_save"]
+        ):
+            raise BusinessException(
+                409,
+                "请先确认角色编辑权限的生效范围",
+                error_code="FIELD_POLICY_PREVIEW_STALE",
+            )
         command = {
             "action": "migrate",
+            **(
+                {"confirm_effective_save": True}
+                if payload["confirm_effective_save"]
+                else {}
+            ),
             "request_id": payload["request_id"],
             "reason": payload["reason"],
             "stamp": payload["stamp"],
@@ -449,6 +627,8 @@ async def prepare_management(
     command = None
     if operation in {"publish", "build", "freeze"}:
         command = mutation_command(operation, payload, role_id, object_id)
+        if operation == "publish" and direct:
+            command["action"] = "save_role"
         # A receipt is a fact, never permission to replay a write. Current authority was checked by owner.
         prior = await policies.receipt(
             db,
@@ -458,9 +638,6 @@ async def prepare_management(
         )
         if prior is not None:
             return wire(prior), None
-    head, objects, bindings, g_epoch, b_epoch = await snapshot(
-        db, tx, tenant, catalog, include_bindings=operation != "defaults-preview"
-    )
     if operation in {"ready", "activate"}:
         if (
             type(manifest_id) is not int
@@ -513,6 +690,9 @@ async def prepare_management(
         "capabilities": capabilities,
         "function_field_defaults": head["function_field_defaults"],
         "department_contact_defaults": head["department_contact_defaults"],
+        "role_field_save_enabled": head["role_field_save_enabled"],
+        "save_effective": direct,
+        "tenant_management": super_role and "system:role:field-policy-view" in codes,
     }
     if operation == "defaults-preview":
         result = await defaults_preview(
@@ -530,19 +710,29 @@ async def prepare_management(
         return wire(common | result), None
     if operation == "catalog":
         start, size = int(payload["cursor"]), payload["limit"]
-        values = [
-            primitive(obj)
-            | {
+        entries = await editor_menu_entries(db, tenant.tenant_id)
+        labels = {oid: dict(p.label_keys) for oid, p in MODULE_POLICIES.items()}
+
+        def editor_object(obj):
+            allowed = editor_accesses(catalog, obj.object_id)
+            return primitive(obj) | {
+                "menu_entries": entries[obj.object_id],
                 "fields": [
                     field_metadata(
                         f,
+                        allowed[f.field_id],
+                        label_key=labels.get(obj.object_id, {}).get(f.field_id),
                         masked_only=head["department_contact_defaults"]
                         and obj.object_id == DEPT
                         and f.field_id in CONTACT_MASKS,
                     )
                     for f in obj.fields
-                ]
+                    if not f.structural and allowed.get(f.field_id)
+                ],
             }
+
+        values = [
+            editor_object(obj)
             for obj in catalog.objects.values()
             if obj.domain_kind == "tenant"
             and obj.object_id in ROLE_CONFIGURABLE_OBJECTS
@@ -560,6 +750,24 @@ async def prepare_management(
             }
         ), None
     if operation == "roles":
+        if not super_role:
+            rows, _, _ = await role_management_service.summarize_roles(
+                db,
+                actor_user_id=tenant.actor_user_id,
+                tenant=tenant,
+                managed_after=int(payload["cursor"]),
+                limit=payload["limit"] + 1,
+            )
+            page = rows[: payload["limit"]]
+            return wire(
+                common
+                | {
+                    "records": [{"role_id": r.role_id} for r in page],
+                    "next_cursor": str(page[-1].role_id)
+                    if len(rows) > len(page)
+                    else None,
+                }
+            ), None
         if context is not None:
             entries = await context.fetch(
                 db,
@@ -609,10 +817,15 @@ async def prepare_management(
         (b for b in bindings if (b["role_id"], b["object_id"]) == (role_id, object_id)),
         None,
     )
-    rules = binding["rules"] if binding and binding["archived_at"] is None else []
+    base = binding
+    if direct and operation in {"object", "preview", "publish"}:
+        base = await policies.effective_binding(
+            db, tenant.tenant_id, catalog, head, role_id, object_id, binding
+        )
+    rules = base["rules"] if base and base["archived_at"] is None else []
     dept_follow = False
     if object_id == DEPT and head["department_contact_defaults"]:
-        if binding and binding["archived_at"] is None:
+        if base and base["archived_at"] is None:
             dept_follow = isinstance(rules, dict)
             grants = tuple(
                 cap_contact(g)
@@ -654,16 +867,14 @@ async def prepare_management(
                 422, "部门联系方式仅支持掩码读取", error_code="FIELD_POLICY_INVALID"
             )
     list_policy = rules.get("list_policy") if isinstance(rules, dict) else None
-    if object_id == "system.user" and (
-        not binding or binding["archived_at"] is not None
-    ):
+    if object_id == "system.user" and (not base or base["archived_at"] is not None):
         list_policy = DEFAULT
     if (
         operation in {"preview", "publish"}
         and list_policy
         and (
             not isinstance(payload["rules"], dict)
-            or not (list_policy.keys() & {"create", "update"})
+            or not (list_policy.keys() - {"mode", "sensitive"})
             <= payload["rules"]["list_policy"].keys()
         )
     ):
@@ -672,9 +883,44 @@ async def prepare_management(
         )
     if operation == "object":
         list_details = {}
-        if object_id == "system.user":
-            list_details = await user_list_editor(
-                db, tx, tenant, catalog, role_id, rules, list_policy, head, objects
+        if object_id == DEPT:
+            list_details["rule_fields"] = dept.rule_fields(catalog)
+            codes = dept.PERMISSION_CODES
+            (
+                action_menus,
+                assigned,
+                super_role,
+                enabled,
+                _,
+            ) = await editor_role_functions(db, tenant, role_id, codes)
+            list_details["action_menu_ids"] = action_menus
+            list_details["menu_requirements"] = {
+                p: []
+                if function_allows(Access(p, f"management.{p}"), super_role, set())
+                else [ids if enabled else []]
+                for p, ids in action_menus.items()
+            }
+            list_details["action_grants"] = {
+                p: function_allows(Access(p, f"management.{p}"), super_role, assigned)
+                for p in codes
+            }
+        if object_id in MODE_OBJECTS:
+            editor_policy = list_policy
+            if object_id != "system.user" and (
+                not base or base["archived_at"] is not None
+            ):
+                editor_policy = module_default_policy(object_uses(catalog, object_id))
+            list_details = await object_mode_editor(
+                db,
+                tx,
+                tenant,
+                catalog,
+                role_id,
+                object_id,
+                rules,
+                editor_policy,
+                head,
+                objects,
             )
         return wire(
             common
@@ -683,7 +929,7 @@ async def prepare_management(
                 "object_id": object_id,
                 **({"department_defaults": True} if dept_follow else {}),
                 "binding_version": binding["binding_version"] if binding else 0,
-                "revision_id": binding["revision_id"] if binding else None,
+                "revision_id": base["revision_id"] if base else None,
                 "rules": rules["rules"] if isinstance(rules, dict) else rules,
                 **list_details,
             }
@@ -739,15 +985,22 @@ async def prepare_management(
         raise BusinessException(
             409, "候选版本已变化，请重载", error_code="FIELD_POLICY_VERSION_CONFLICT"
         )
-    if (
-        operation in {"preview", "publish"}
-        and object_id == DEPT
-        and head["department_contact_defaults"]
-    ):
-        payload["rules"] = department_revision_rules(binding, payload["rules"])
+    if operation in {"preview", "publish"}:
+        payload["rules"] = role_revision_rules(
+            catalog, object_id, base, payload["rules"]
+        )
+        # Check the complete revision budget and conflicts before signing.
+        load_policy_rules(
+            catalog,
+            payload["rules"],
+            tenant_id=tenant.tenant_id,
+            role_id=role_id,
+            object_id=object_id,
+        )
     context = {
         "tenant": tenant.tenant_id,
         "actor": tenant.actor_user_id,
+        "save_effective": direct,
         "user_version": actor.auth_version,
         "tenant_version": tenant.tenant_version,
         "g": g_epoch,

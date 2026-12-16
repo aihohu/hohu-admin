@@ -64,26 +64,11 @@ async def project_resume_terminal(db, action, current_user, tenant):
     result_data = action.result_data if ok else None
     result_ui = action.result_ui if ok else None
     if current_user is not None and lineage is not None and ok:
-        export_ids: list[str] = []
-        if action.execute_tool_name == "user.export" and isinstance(result_data, dict):
-            export_id = result_data.get("exportId") or result_data.get("export_id")
-            if export_id:
-                export_ids.append(str(export_id))
-        result_data = await result_projection_service.refresh_download_urls(
-            db,
-            current_user,
-            tenant=tenant,
-            lineage=lineage,
-            value=result_data,
-            resource_ids=export_ids,
-        )
-        result_ui = await result_projection_service.refresh_download_urls(
-            db,
-            current_user,
-            tenant=tenant,
-            lineage=lineage,
-            value=result_ui,
-            resource_ids=export_ids,
+        (
+            result_data,
+            result_ui,
+        ) = await result_projection_service.refresh_terminal_downloads(
+            db, current_user, tenant=tenant, lineage=lineage, action=action
         )
     fallback_error = {
         PreparedActionStatus.REJECTED: "USER_REJECTED",

@@ -34,6 +34,7 @@ from app.modules.system.constants import (
     USER_EXPORT_ASYNC_THRESHOLD,
     ExportTaskStatus,
 )
+from app.modules.system.field_policy.list_admission import user_export_roles
 from app.modules.system.models.dept import Dept
 from app.modules.system.models.user import User
 from app.modules.system.models.user_transfer import UserExportTask
@@ -49,10 +50,10 @@ from app.modules.system.service.transfer_cleanup_service import (
 from app.modules.system.service.user_import_template_service import (
     _build_dept_full_path,
 )
-from app.modules.system.service.user_import_validator import (
-    _compute_accessible_dept_ids,
+from app.utils.data_scope import (
+    get_user_filters_from_resolution,
+    resolve_data_scope_for_roles,
 )
-from app.utils.data_scope import get_user_data_scope_filters
 from app.utils.pagination import paginate
 
 #: Excel 列顺序，与 ``EXPORT_ALLOWED_FIELDS`` 保持一致。
@@ -109,6 +110,15 @@ def _validate_reason(reason: str) -> str:
     return stripped
 
 
+async def resolve_export_scope(db, user, *, tenant):
+    return await resolve_data_scope_for_roles(
+        db,
+        user=user,
+        roles=user_export_roles(user.roles, tenant.tenant_id),
+        tenant=tenant,
+    )
+
+
 async def _query_users_with_data_scope(
     db: AsyncSession,
     filter_: UserExportFilter,
@@ -148,10 +158,8 @@ async def _query_users_with_data_scope(
         stmt = stmt.where(User.user_id.in_(subq))
 
     # data_scope（HR 只能导他可见的部门用户）
-    scope_filters = await get_user_data_scope_filters(
-        db,
-        current_user,
-        tenant=tenant,
+    scope_filters = get_user_filters_from_resolution(
+        await resolve_export_scope(db, current_user, tenant=tenant)
     )
     for f in scope_filters:
         stmt = stmt.where(f)
@@ -335,11 +343,8 @@ async def export_users_to_excel(
     reason_clean = _validate_reason(reason)
 
     # 1. 计算 accessible_dept_ids（filter_snapshot 冻结用）
-    accessible_dept_ids = await _compute_accessible_dept_ids(
-        db,
-        current_user,
-        tenant=tenant,
-    )
+    scope = await resolve_export_scope(db, current_user, tenant=tenant)
+    accessible_dept_ids = scope.accessible_dept_ids
     accessible_dept_ids_snapshot: list[int] | None = (
         None if accessible_dept_ids is None else sorted(accessible_dept_ids)
     )

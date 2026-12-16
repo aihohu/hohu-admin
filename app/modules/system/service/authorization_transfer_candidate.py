@@ -56,9 +56,6 @@ from app.modules.system.service.user_import_parser import (
     import_file_has_column,
     parse_import_excel,
 )
-from app.modules.system.service.user_import_validator import (
-    _compute_accessible_dept_ids,
-)
 from app.modules.system.service.user_transfer_fields import user_transfer_fields
 
 
@@ -465,7 +462,8 @@ class TransferCandidate:
         data = await file_transform_worker.run(build_export_workbook, projection)
         if len(data) > 10 * 1024 * 1024:
             raise _limit()
-        departments = await _compute_accessible_dept_ids(db, user, tenant=tenant)
+        export_scope = await exports.resolve_export_scope(db, user, tenant=tenant)
+        departments = export_scope.accessible_dept_ids
         now = (await tx.database_now()).astimezone(UTC).replace(tzinfo=None)
         key = ResourceKey(K.EXPORT_TASK, tenant.tenant_id, command.resource_id)
         identity = command.execution.identity("export", command.resource_id)
@@ -779,7 +777,8 @@ class TransferCandidate:
                 raise AuthorizationException(
                     error_code="AI_RESULT_PROJECTION_FORBIDDEN"
                 )
-            current = await _compute_accessible_dept_ids(db, user, tenant=tenant)
+            export_scope = await exports.resolve_export_scope(db, user, tenant=tenant)
+            current = export_scope.accessible_dept_ids
             previous = row["filter_snapshot"].get("accessible_dept_ids")
             if current is not None and (
                 previous is None or not set(previous) <= set(current)

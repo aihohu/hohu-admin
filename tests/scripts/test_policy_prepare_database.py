@@ -137,31 +137,54 @@ async def test_live_preparation_keeps_normal_admission_closed(
                     )
                 ).status_code == 401
                 await assert_closed(admin, writer, tmp_path)
-                result = await client.post(
-                    "/policy-prepare/command",
-                    json={
-                        "action": "publish",
-                        "requestId": str(uuid4()),
-                        "expectedVersion": 1,
-                        "reason": "explicit test candidate",
-                        "roleId": str(rid),
-                        "objectId": "system.user",
-                        "bindingVersion": 0,
+                candidate = {
+                    "action": "publish",
+                    "requestId": str(uuid4()),
+                    "expectedVersion": 1,
+                    "reason": "explicit test candidate",
+                    "roleId": str(rid),
+                    "objectId": "system.user",
+                    "bindingVersion": 0,
+                    "rules": [
+                        {
+                            "fieldId": "nickname",
+                            "access": {
+                                "operation": "read",
+                                "purpose": "management.read",
+                                "use": "",
+                            },
+                            "effect": "allow",
+                            "level": "plain",
+                            "maskId": None,
+                        }
+                    ],
+                }
+                for invalid in (
+                    {"objectId": "system.role", "rules": []},
+                    {
+                        "objectId": "system.dept",
+                        "rules": [{**candidate["rules"][0], "fieldId": "dept_name"}],
+                    },
+                    {
                         "rules": [
                             {
-                                "fieldId": "nickname",
+                                **candidate["rules"][0],
                                 "access": {
                                     "operation": "read",
-                                    "purpose": "management.read",
+                                    "purpose": "own-account",
                                     "use": "",
                                 },
-                                "effect": "allow",
-                                "level": "plain",
-                                "maskId": None,
                             }
-                        ],
+                        ]
                     },
-                )
+                ):
+                    rejected = await client.post(
+                        "/policy-prepare/command",
+                        json={**candidate, **invalid},
+                    )
+                    assert rejected.status_code == 422, rejected.status_code
+                    assert rejected.json()["errorCode"] == "FIELD_POLICY_INVALID"
+                result = await client.post("/policy-prepare/command", json=candidate)
                 assert result.status_code == 200, result.text
                 displayed = (await client.get("/policy-prepare/catalog")).json()[
                     "data"
