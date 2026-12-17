@@ -20,6 +20,7 @@ from app.modules.system.field_policy.department_defaults import (
     cap_contact,
     department_grants,
 )
+from app.modules.system.field_policy.management_defaults import ACTIONS, management_uses
 from app.modules.system.field_policy.user_list_policy import (
     CREATE,
     DEFAULT,
@@ -98,6 +99,15 @@ def role_changes(catalog, tid, role, codes, bound, grants, head):
     )
     if head["function_field_defaults"]:
         return result
+    for action in ACTIONS:
+        if action not in catalog.actions:
+            continue
+        by_object = defaultdict(dict)
+        for use in management_uses(catalog, action, is_super, codes):
+            if use.ref.object_id not in bound:
+                by_object[use.ref.object_id][use.ref.field_id, use.access] = "plain"
+        for obj, after in by_object.items():
+            result += changes(obj, {}, after, action)
     if "system.user" not in bound:
         ordinary = selected_grants(tid, rid, DEFAULT)
         defaults = selected_grants(tid, rid, with_contact_defaults(DEFAULT))

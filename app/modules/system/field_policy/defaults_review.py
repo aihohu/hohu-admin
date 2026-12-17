@@ -12,7 +12,7 @@ from app.modules.system.field_policy.management_preview import (
 def defaults_stamp(tid, catalog, head, g_epoch, b_epoch):
     return digest(
         [
-            "tenant-defaults/1",
+            "tenant-defaults/3",
             settings.RELEASE_BUILD_SHA,
             tid,
             catalog.digest,

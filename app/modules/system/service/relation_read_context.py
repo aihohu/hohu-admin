@@ -36,6 +36,10 @@ from app.modules.system.field_policy.department_defaults import (
 from app.modules.system.field_policy.dept.field_policy import CONTACT_MASKS
 from app.modules.system.field_policy.generic_compat import convert_legacy_grants
 from app.modules.system.field_policy.list_admission import FieldRoles, user_export_roles
+from app.modules.system.field_policy.management_defaults import (
+    form_actions,
+    management_functions,
+)
 from app.modules.system.field_policy.ordinary_catalog import (
     production_catalog as relation_catalog,
 )
@@ -421,6 +425,8 @@ async def _build_context(
             catalog=catalog,
             object_ids=objects,
             role_ids=ids,
+            management_actions=form_actions(action),
+            management_roles=management_functions(roles, tenant.tenant_id, action),
             list_defaults=action == "user.list-read",
             department_roles=role_functions(roles)
             if DEPT in objects and action != "user.list-read"

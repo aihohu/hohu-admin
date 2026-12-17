@@ -394,6 +394,14 @@ async def test_trace_reader_rechecks_permission_and_reports_unknown(execution_ca
         tenant=case.tenant, actor_user_version=1, query=TraceListQuery()
     )
     assert page.total == 1 and page.records[0].statuses == ["running"]
+    for filters in ({"agent_code": "not_visible"}, {"actor_id": 987654321}):
+        with pytest.raises(BusinessException) as denied:
+            await owner.list(
+                tenant=case.tenant,
+                actor_user_version=1,
+                query=TraceListQuery(**filters),
+            )
+        assert denied.value.error_code == "FIELD_POLICY_DENIED"
     detail = await owner.detail(
         tenant=case.tenant, actor_user_version=1, trace_id=case.claim.trace_id
     )

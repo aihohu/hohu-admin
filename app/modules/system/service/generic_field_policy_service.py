@@ -29,6 +29,7 @@ from app.modules.system.field_policy.department_defaults import (
     department_grants,
     function_allows,
 )
+from app.modules.system.field_policy.management_defaults import management_grants
 from app.modules.system.field_policy.management_preview import stale
 from app.modules.system.field_policy.registry import MODULE_POLICIES
 from app.modules.system.field_policy.user.field_policy import (
@@ -223,6 +224,8 @@ class GenericFieldPolicyService:
         catalog,
         object_id,
         role_ids,
+        management_actions=(),
+        management_roles=None,
         list_defaults=False,
         read_default_roles=(),
         department_roles=None,
@@ -235,6 +238,8 @@ class GenericFieldPolicyService:
             catalog=catalog,
             object_ids={object_id},
             role_ids=role_ids,
+            management_actions=management_actions,
+            management_roles=management_roles,
             list_defaults=list_defaults,
             read_default_roles=read_default_roles,
             department_roles=department_roles,
@@ -253,6 +258,8 @@ class GenericFieldPolicyService:
         catalog,
         object_ids,
         role_ids,
+        management_actions=(),
+        management_roles=None,
         list_defaults=False,
         read_default_roles=(),
         department_roles=None,
@@ -404,6 +411,16 @@ class GenericFieldPolicyService:
                     if code in codes and (rid, name) not in existing
                 )
             if head["function_field_defaults"] and selected_roles:
+                if management_actions:
+                    defaults += management_grants(
+                        catalog,
+                        tenant_id,
+                        states,
+                        selected_roles,
+                        bound,
+                        management_actions,
+                        management_roles or {},
+                    )
                 for name in sorted(states.keys() & MODULE_POLICIES.keys()):
                     unbound = [
                         rid for rid in selected_roles if (name, rid) not in bound
