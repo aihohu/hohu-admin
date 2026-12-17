@@ -202,6 +202,47 @@ async def test_view_only_operator_can_browse_managed_role(editor):
     assert read.json()["data"]["capabilities"]["edit"] is False
 
 
+async def test_editor_title_follows_current_role_query_permission(editor):
+    path = f"/roles/{TARGET}/objects/{DEMO}"
+    async with management_client(editor) as client:
+
+        async def title():
+            response = await client.get(path)
+            assert response.status_code == 200, response.text
+            return response.json()["data"]["role"]
+
+        assert await title() == {"roleId": str(TARGET)}
+        async with editor[1].begin() as db:
+            await db.execute(
+                insert(Menu).values(
+                    tenant_id=0,
+                    menu_id=806,
+                    menu_name="List roles",
+                    permission="system:role:list",
+                    status="1",
+                    menu_type="F",
+                )
+            )
+            await db.execute(
+                insert(role_menus).values(tenant_id=0, role_id=201, menu_id=806)
+            )
+        current = await title()
+        assert current["roleName"] == f"target-{TARGET}"
+        assert current["roleCode"] == f"TARGET_{TARGET}"
+        assert str(current["dataScope"]) == "5"
+        forbidden = await client.get(f"/roles/602/objects/{DEMO}")
+        assert forbidden.status_code == 403
+        async with editor[1].begin() as db:
+            await db.execute(
+                delete(role_menus).where(
+                    role_menus.c.tenant_id == 0,
+                    role_menus.c.role_id == 201,
+                    role_menus.c.menu_id == 806,
+                )
+            )
+        assert await title() == {"roleId": str(TARGET)}
+
+
 async def test_editor_role_directory_excludes_self_out_of_scope_and_other_tenant(
     editor,
 ):

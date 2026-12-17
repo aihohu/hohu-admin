@@ -20,6 +20,10 @@ from app.core.field_policy.contracts import denied, require
 from app.core.rbac import is_super_admin
 from app.modules.auth.permission_collect import collect_user_buttons
 from app.modules.system.data_scope_demo.field_policy import POLICY as DEMO_POLICY
+from app.modules.system.field_policy.management_defaults import (
+    form_actions,
+    management_functions,
+)
 from app.modules.system.field_policy.ordinary_catalog import (
     EXACT,
     READ,
@@ -239,6 +243,10 @@ async def load_ordinary_context(
             catalog=catalog,
             object_id=object_id,
             role_ids=role_ids,
+            management_actions=form_actions(action) if dictionary else (),
+            management_roles=management_functions(roles, tenant.tenant_id, action)
+            if dictionary
+            else None,
         )
     if dictionary:
         # Dictionaries have tenant-wide rows. Historical explicit denials

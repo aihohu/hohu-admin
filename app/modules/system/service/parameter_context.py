@@ -27,6 +27,10 @@ from app.modules.system.field_policy.control_catalog import (
     project_next_run,
 )
 from app.modules.system.field_policy.control_values import _SECRET_PARTS
+from app.modules.system.field_policy.management_defaults import (
+    form_actions,
+    management_functions,
+)
 from app.modules.system.field_policy.ordinary_catalog import production_catalog
 from app.modules.system.models.field_policy import FieldPolicyHead
 from app.modules.system.models.user_field_policy import UserFieldPolicyState
@@ -358,7 +362,9 @@ async def load_parameter_context(db, tx, *, tenant, actor_user_version, action):
         actor = await load_current_user(
             db, tenant=tenant, actor_user_version=actor_user_version
         )
-    roles = tuple(r for r in actor.roles if r.status == "1")
+    roles = tuple(
+        r for r in actor.roles if r.status == "1" and r.tenant_id == tenant.tenant_id
+    )
     limit(len(roles) <= 1024)
     permissions = frozenset(collect_user_buttons(actor))
     if any(r.role_code == "R_SUPER" for r in roles):
@@ -403,6 +409,10 @@ async def load_parameter_context(db, tx, *, tenant, actor_user_version, action):
                     catalog=catalog,
                     object_id=obj,
                     role_ids=ids,
+                    management_actions=form_actions(action),
+                    management_roles=management_functions(
+                        roles, tenant.tenant_id, action
+                    ),
                 )
     return ParameterContext(
         tenant,

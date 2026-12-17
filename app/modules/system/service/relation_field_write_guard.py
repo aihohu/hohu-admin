@@ -27,6 +27,7 @@ from app.modules.system.field_policy.department_defaults import (
 )
 from app.modules.system.field_policy.generic_compat import convert_legacy_grants
 from app.modules.system.field_policy.list_admission import user_write_roles
+from app.modules.system.field_policy.management_defaults import management_functions
 from app.modules.system.field_policy.ordinary_catalog import (
     production_catalog as relation_catalog,
 )
@@ -108,7 +109,15 @@ class RelationWriteContext:
 
 
 async def load_relation_write_context(
-    db, tx, *, tenant, actor_user_version, facts, objects, user_action=None
+    db,
+    tx,
+    *,
+    tenant,
+    actor_user_version,
+    facts,
+    objects,
+    user_action=None,
+    management_actions=(),
 ):
     tx.assert_session(db)
     tx.assert_barrier(tenant.tenant_id)
@@ -195,6 +204,12 @@ async def load_relation_write_context(
                 catalog=catalog,
                 object_id=obj,
                 role_ids=tuple(str(r.role_id) for r in roles),
+                management_actions=management_actions,
+                management_roles=management_functions(
+                    roles, tenant.tenant_id, management_actions[0]
+                )
+                if management_actions
+                else None,
                 list_defaults=user_action is not None,
                 department_roles=role_functions(roles) if obj == DEPT else None,
                 creating_roles=role_functions(roles)
@@ -337,6 +352,9 @@ async def validate_relation_system_fields(
         actor_user_version=actor_user_version,
         facts=facts,
         objects=objects,
+        management_actions=(operation,)
+        if operation in {"role.create", "role.update"}
+        else (),
         user_action=operation if operation in {"user.create", "user.update"} else None,
     )
     if context is None:
@@ -401,6 +419,7 @@ async def validate_menu_fields(db, tx, *, tenant, actor_user_version, facts, cha
         actor_user_version=actor_user_version,
         facts=facts,
         objects={"system.menu"},
+        management_actions=("menu.create", "menu.update"),
     )
     if context is None:
         return

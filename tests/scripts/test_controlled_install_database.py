@@ -1,8 +1,10 @@
 """Real migration and seed on fenced connections, never a mocked database."""
 
 import asyncio
+import io
 import json
 
+import openpyxl
 import pytest
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
@@ -11,6 +13,7 @@ from sqlalchemy import insert, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from alembic import command
+from app.core import file_storage
 from app.core.exceptions import BusinessException
 from app.core.security import get_password_hash
 from app.db import authorization_http, session
@@ -128,6 +131,126 @@ async def initialize_governed_old_schema(writer):
             )
 
 
+async def assert_initial_management(client):
+    """Prove the ordinary console works without hidden policy bindings."""
+
+    async def request(method, path, **kwargs):
+        response = await client.request(method, "/system/" + path, **kwargs)
+        assert response.status_code == 200, (path, response.text)
+        return response.json()["data"]
+
+    listings = {
+        path: await client.get("/system/" + path)
+        for path in ("role/list", "role/all", "menu/list")
+    }
+    assert {k: v.status_code for k, v in listings.items()} == dict.fromkeys(
+        listings, 200
+    )
+    assert any(
+        r["roleCode"] == "R_SUPER"
+        for r in listings["role/list"].json()["data"]["records"]
+    )
+    assert listings["role/all"].json()["data"][0]["roleName"]
+    assert listings["menu/list"].json()["data"]["records"][0]["menuName"]
+    for surface in ("menu", "role"):
+        form = await request(
+            "GET", surface + "/form-context", params={"mode": "create"}
+        )
+        assert form["fieldPolicy"]["canCreate"]
+    await request(
+        "POST",
+        "role/add",
+        json={
+            "roleName": "Operator",
+            "roleCode": "INSTALL_OP",
+            "status": "1",
+            "dataScope": "5",
+        },
+    )
+    roles = await request("GET", "role/list", params={"roleCode": "INSTALL_OP"})
+    assert [r["roleName"] for r in roles["records"]] == ["Operator"]
+    rid = roles["records"][0]["roleId"]
+    assert await request("GET", "role/menus/" + rid) == []
+    form = await request(
+        "GET", "role/form-context", params={"mode": "update", "recordId": rid}
+    )
+    assert form["record"]["roleName"] == "Operator"
+    assert "role_name" in form["fieldPolicy"]["update"]
+    await request("PUT", "role/" + rid, json={"roleName": "Updated"})
+    updated = await request("GET", "role/list", params={"roleName": "Updated"})
+    assert [r["roleId"] for r in updated["records"]] == [rid]
+    await request("DELETE", "role/" + rid)
+    menu = {"menuName": "InstallProbe", "menuType": "C", "status": "1"}
+    await request("POST", "menu/add", json=menu)
+    result = await request("GET", "menu/all")
+    (entry,) = [r for r in result if r["menuName"] == "InstallProbe"]
+    mid = entry["menuId"]
+    form = await request(
+        "GET", "menu/form-context", params={"mode": "update", "recordId": mid}
+    )
+    assert form["record"]["menuName"] == "InstallProbe"
+    assert "menu_name" in form["fieldPolicy"]["update"]
+    await request("PUT", "menu/" + mid, json=menu | {"menuName": "UpdatedProbe"})
+    result = await request("GET", "menu/all")
+    assert [r["menuName"] for r in result if r["menuId"] == mid] == ["UpdatedProbe"]
+    await request("DELETE", "menu/" + mid)
+
+    await request(
+        "POST",
+        "dict-type/add",
+        json={"dictName": "Install type", "dictType": "install_type", "status": "1"},
+    )
+    await request(
+        "POST",
+        "dict-data/add",
+        json={
+            "dictType": "install_type",
+            "dictLabel": "Blue",
+            "dictValue": "blue",
+            "dictSort": 1,
+            "isDefault": "N",
+            "status": "1",
+        },
+    )
+    options = await request("GET", "dict-data/type/install_type")
+    assert [(o["dictLabel"], o["dictValue"]) for o in options] == [("Blue", "blue")]
+    brand = await request("GET", "setting/brand")
+    assert "site_name" in brand["fieldPolicy"]["read"]
+    assert "site_name" in brand["fieldPolicy"]["update"]
+    form = await request("GET", "config/form", params={"mode": "create"})
+    await request(
+        "POST",
+        "config/add",
+        json={
+            "configName": "Probe",
+            "configKey": "http.probe",
+            "configValue": "example",
+            "configGroup": "custom",
+            "status": "1",
+            "formReceipt": form["formReceipt"],
+        },
+    )
+    configs = await request("GET", "config/list", params={"configKey": "http.probe"})
+    assert configs["records"][0]["configValue"] == "example"
+    logins = await request("GET", "login-log/list")
+    assert logins["records"][0]["status"]
+
+    exported = await client.post(
+        "/system/user/export",
+        json={"userName": "admin", "reason": "Initial install smoke test"},
+    )
+    assert exported.status_code == 200
+    workbook = openpyxl.load_workbook(io.BytesIO(exported.content), data_only=True)
+    header, row = workbook.active.values
+    workbook.close()
+    assert len(header) == 5 and "admin" in row
+    tasks = await request("GET", "user/export")
+    task = tasks["records"][0]
+    assert task["rowCount"] == 1
+    download = await client.get("/system/user/export/" + task["exportId"] + "/download")
+    assert download.status_code == 200 and download.content == exported.content
+
+
 @pytest.mark.parametrize("bootstrap", [True, False])
 async def test_install_and_explicit_resume_preserve_data_and_application_access(
     deployment_database, tmp_path, monkeypatch, bootstrap
@@ -135,6 +258,11 @@ async def test_install_and_explicit_resume_preserve_data_and_application_access(
     admin, writer, role, _ = deployment_database
     if not bootstrap:
         await initialize_governed_old_schema(writer)
+    monkeypatch.setattr(
+        file_storage,
+        "_file_storage",
+        file_storage.LocalFileStorage(tmp_path / "exports"),
+    )
     args = options(tmp_path, role, monkeypatch, admin, bootstrap=bootstrap)
     result = await complete_install(args, monkeypatch)
     assert result["state"] == "prepared-admission-closed"
@@ -167,11 +295,14 @@ async def test_install_and_explicit_resume_preserve_data_and_application_access(
             )
             assert login.status_code == 200, login.text
             client.headers["Authorization"] = "Bearer " + login.json()["data"]["token"]
-            denied = await client.get("/system/role/list")
-            assert (denied.status_code, denied.json()["errorCode"]) == (
-                403,
-                "FIELD_POLICY_DENIED",
-            )
+            if bootstrap:
+                await assert_initial_management(client)
+            else:
+                denied = await client.get("/system/role/list")
+                assert (denied.status_code, denied.json()["errorCode"]) == (
+                    403,
+                    "FIELD_POLICY_DENIED",
+                )
             for path in (
                 "/auth/getUserInfo",
                 "/auth/getUserRoutes",
@@ -187,7 +318,11 @@ async def test_install_and_explicit_resume_preserve_data_and_application_access(
                 + roles[0]["roleId"]
                 + "/objects/system.user"
             )
-            assert (await client.get(target)).status_code == 200
+            document = await client.get(target)
+            assert document.status_code == 200
+            if bootstrap:
+                title = document.json()["data"]["role"]
+                assert title["roleName"] and title["roleCode"] and title["dataScope"]
     async with writer.connect() as db:
         assert (
             await db.scalar(text("SELECT version_num FROM alembic_version"))

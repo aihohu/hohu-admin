@@ -538,14 +538,21 @@ async def prepare_management(
         )
     ):
         raise forbidden()
+    # The regular editor has already proved the target is manageable. Reuse
+    # the same projection as the list only when that read is authorized.
+    # The repair directory and field-only operators retain their fixed anchors.
+    codes = collect_user_permission_codes(actor)
+    list_title = (
+        direct
+        and operation == "object"
+        and head["function_field_defaults"]
+        and (super_role or "system:role:list" in codes)
+    )
     context = None
-    if super_role and operation in {
-        "roles",
-        "object",
-        "preview",
-        "publish",
-        "defaults-preview",
-    }:
+    if list_title or (
+        super_role
+        and operation in {"roles", "object", "preview", "publish", "defaults-preview"}
+    ):
         from app.modules.system.service.relation_read_context import (  # noqa: PLC0415
             load_relation_read_context,
         )
@@ -556,7 +563,7 @@ async def prepare_management(
                 tx,
                 tenant=tenant,
                 actor_user_version=actor.auth_version,
-                action="role.management-read",
+                action="role.list" if list_title else "role.management-read",
                 objects={"system.role"},
             )
         except BusinessException as exc:
@@ -665,7 +672,6 @@ async def prepare_management(
             ),
         )
         return (wire(prior), None) if prior is not None else (None, command)
-    codes = collect_user_permission_codes(actor)
     qualified = qualification is not None
     if qualified:
         try:
@@ -869,6 +875,15 @@ async def prepare_management(
     list_policy = rules.get("list_policy") if isinstance(rules, dict) else None
     if object_id == "system.user" and (not base or base["archived_at"] is not None):
         list_policy = DEFAULT
+        # Only suggest ordinary export columns for the first installation draft.
+        # An omitted purpose in a saved policy or an older client stays omitted.
+        if (
+            operation == "object"
+            and not base
+            and head["active_manifest_id"] is None
+            and head["function_field_defaults"]
+        ):
+            list_policy = {**DEFAULT, "export": []}
     if (
         operation in {"preview", "publish"}
         and list_policy

@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 from app.core.authorization_plan import LockPlan, ResourceKey, ResourceKind
 from app.core.exceptions import NotFoundException
+from app.core.field_policy.contracts import denied
 from app.db.authorization_plan_session import _order_error
 from app.modules.ai.models.conversation import AiConversation
 from app.modules.ai.models.message import AiMessage
@@ -172,6 +173,20 @@ class TraceCandidate:
         )
         dependencies = [("queued_at", SORT)]
         if query is not None:
+            # A hidden actor or Agent must not be discoverable through totals.
+            if (
+                query.agent_code is not None
+                and query.agent_code not in context.visible_agent_codes
+            ):
+                raise denied()
+            if query.actor_id is not None:
+                record = context.record("ai.operation_log", "query", context.scopes)
+                if not context.decisions(record)[
+                    "actor_name"
+                ].allowed or query.actor_id not in await context.user_names(
+                    db, (query.actor_id,)
+                ):
+                    raise denied()
             dependencies += [
                 (name, EQ)
                 for name in ("tool_name", "agent_code", "status")
