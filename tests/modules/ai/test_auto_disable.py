@@ -1,6 +1,6 @@
 """AI 用户级自动禁用测试。
 
-使用 fakeredis 隔离 Redis（无外部依赖）。
+使用 fakeredis 隔离 Redis，禁用阈值仍通过授权运行时读取测试库。
 """
 
 # ruff: noqa: PLC0415
@@ -52,7 +52,7 @@ async def check_user_disabled(redis, user_id: int, *, tenant=TENANT):
 
 
 @pytest.fixture
-async def fake_redis():
+async def fake_redis(_auxiliary_db_connections):
     """fakeredis 异步客户端，decode_responses=True（与生产一致），自动清理"""
     redis = fakeredis_async.FakeRedis(decode_responses=True)
     try:

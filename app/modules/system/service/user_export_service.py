@@ -34,6 +34,7 @@ from app.modules.system.constants import (
     USER_EXPORT_ASYNC_THRESHOLD,
     ExportTaskStatus,
 )
+from app.modules.system.field_policy.list_admission import user_export_roles
 from app.modules.system.models.dept import Dept
 from app.modules.system.models.user import User
 from app.modules.system.models.user_transfer import UserExportTask
@@ -49,10 +50,10 @@ from app.modules.system.service.transfer_cleanup_service import (
 from app.modules.system.service.user_import_template_service import (
     _build_dept_full_path,
 )
-from app.modules.system.service.user_import_validator import (
-    _compute_accessible_dept_ids,
+from app.utils.data_scope import (
+    get_user_filters_from_resolution,
+    resolve_data_scope_for_roles,
 )
-from app.utils.data_scope import get_user_data_scope_filters
 from app.utils.pagination import paginate
 
 #: Excel 列顺序，与 ``EXPORT_ALLOWED_FIELDS`` 保持一致。
@@ -109,12 +110,22 @@ def _validate_reason(reason: str) -> str:
     return stripped
 
 
+async def resolve_export_scope(db, user, *, tenant):
+    return await resolve_data_scope_for_roles(
+        db,
+        user=user,
+        roles=user_export_roles(user.roles, tenant.tenant_id),
+        tenant=tenant,
+    )
+
+
 async def _query_users_with_data_scope(
     db: AsyncSession,
     filter_: UserExportFilter,
     current_user: User,
     *,
     tenant: TenantContext,
+    max_rows: int | None = None,
 ) -> list[User]:
     """按筛选条件和数据权限查询用户列表。
 
@@ -147,15 +158,15 @@ async def _query_users_with_data_scope(
         stmt = stmt.where(User.user_id.in_(subq))
 
     # data_scope（HR 只能导他可见的部门用户）
-    scope_filters = await get_user_data_scope_filters(
-        db,
-        current_user,
-        tenant=tenant,
+    scope_filters = get_user_filters_from_resolution(
+        await resolve_export_scope(db, current_user, tenant=tenant)
     )
     for f in scope_filters:
         stmt = stmt.where(f)
 
     stmt = stmt.order_by(User.user_id)
+    if max_rows is not None:
+        stmt = stmt.limit(max_rows)
     result = await db.execute(stmt)
     rows = list(result.scalars().all())
     if filter_.user_names is not None and {row.user_name for row in rows} != set(
@@ -180,13 +191,12 @@ def _build_excel(rows: list[User], dept_lookup: dict[int, Dept]) -> bytes:
     - ``user_gender``：翻译为未知、男或女
     - create_time：YYYY-MM-DD HH:MM:SS 格式（防 Excel 时区漂移）
     """
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "users"
+    return _build_excel_values(_excel_values(rows, dept_lookup))
 
-    # 表头（中文，便于管理员直接读；导入模板表头是英文，导出可读性优先）
-    ws.append([header for _, header in _EXPORT_COLUMN_ORDER])
 
+def _excel_values(rows, dept_lookup) -> tuple[tuple[str, ...], ...]:
+    """Freeze only the public export whitelist before crossing a worker boundary."""
+    values = []
     for user in rows:
         role_codes = ",".join(
             r.role_code for r in (user.roles or []) if r.status == "1"
@@ -219,7 +229,17 @@ def _build_excel(rows: list[User], dept_lookup: dict[int, Dept]) -> bytes:
             else:
                 value = getattr(user, field, "")
                 row_values.append("" if value is None else str(value))
-        ws.append(row_values)
+        values.append(tuple(row_values))
+    return tuple(values)
+
+
+def _build_excel_values(values: tuple[tuple[str, ...], ...]) -> bytes:
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "users"
+    ws.append([header for _, header in _EXPORT_COLUMN_ORDER])
+    for row in values:
+        ws.append(row)
 
     buffer = io.BytesIO()
     wb.save(buffer)
@@ -323,11 +343,8 @@ async def export_users_to_excel(
     reason_clean = _validate_reason(reason)
 
     # 1. 计算 accessible_dept_ids（filter_snapshot 冻结用）
-    accessible_dept_ids = await _compute_accessible_dept_ids(
-        db,
-        current_user,
-        tenant=tenant,
-    )
+    scope = await resolve_export_scope(db, current_user, tenant=tenant)
+    accessible_dept_ids = scope.accessible_dept_ids
     accessible_dept_ids_snapshot: list[int] | None = (
         None if accessible_dept_ids is None else sorted(accessible_dept_ids)
     )

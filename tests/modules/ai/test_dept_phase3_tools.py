@@ -361,6 +361,13 @@ async def test_department_write_dry_runs_build_scalar_gateway_presentations(
         result = await dry_run(ctx, **args)
         frozen_args = result.execution_args
         assert frozen_args is not None
+        if tool is system_ai_tools.dept_create:
+            assert "phone" not in frozen_args and "email" not in frozen_args
+            supplied = await dry_run(
+                ctx, **args, phone=None, email="owner@example.test"
+            )
+            assert supplied.execution_args["phone"] is None
+            assert supplied.execution_args["email"] == "owner@example.test"
         summary = DryRunSummary(
             summary=result.reason or "confirm",
             affected_count=result.count,

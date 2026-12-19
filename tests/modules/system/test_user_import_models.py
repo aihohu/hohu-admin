@@ -14,6 +14,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
 from app.core.security import get_password_hash
+from app.db.session import engine
 from app.modules.system.constants import (
     ExportTaskStatus,
     ImportBatchStatus,
@@ -63,6 +64,27 @@ def _sample_batch_kwargs(**overrides):
 
 
 class TestUserImportBatchOrm:
+    async def test_unique_failure_preserves_previous_fixture_commit(self, db_session):
+        # A service-level commit must remain inside the fixture's transaction.
+        await db_session.commit()
+        db_session.add_all(
+            [
+                UserImportBatch(**_sample_batch_kwargs(batch_id=batch_id))
+                for batch_id in ("duplicate-a", "duplicate-b")
+            ]
+        )
+        with pytest.raises(IntegrityError):
+            await db_session.flush()
+        await db_session.rollback()
+
+        operator = select(User.user_id).where(
+            User.tenant_id == TENANT_ID, User.user_id == TEST_OPERATOR_ID
+        )
+        assert db_session.bind.in_transaction()
+        assert await db_session.scalar(operator) == TEST_OPERATOR_ID
+        async with engine.connect() as observer:
+            assert await observer.scalar(operator) is None
+
     async def test_insert_and_select_roundtrip(self, db_session):
         batch = UserImportBatch(**_sample_batch_kwargs())
         db_session.add(batch)
