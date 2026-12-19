@@ -54,15 +54,15 @@ async def db_session() -> AsyncSession:
     不做任何 DELETE / TRUNCATE。
     """
     _reset_redis_client()
-    async with engine.connect() as conn:
-        outer = await conn.begin()
-        try:
-            async with AsyncSessionLocal(bind=conn) as session:
-                yield session
-        finally:
-            await outer.rollback()
     try:
+        async with engine.connect() as conn:
+            outer = await conn.begin()
+            try:
+                async with AsyncSessionLocal(
+                    bind=conn, join_transaction_mode="create_savepoint"
+                ) as session:
+                    yield session
+            finally:
+                await outer.rollback()
+    finally:
         await engine.dispose()
-    except RuntimeError as e:
-        if "Event loop is closed" not in str(e):
-            raise

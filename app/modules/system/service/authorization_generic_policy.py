@@ -11,6 +11,7 @@ from app.modules.system.models.field_policy import FieldPolicyObjectState as Obj
 from app.modules.system.models.tenant import Tenant
 from app.modules.system.models.user_field_policy import UserFieldPolicyGlobalGuard as G
 from app.modules.system.models.user_field_policy import UserFieldPolicyState as B
+from app.modules.system.service.authorization_control_audit import ControlAudit
 
 GENERIC_POLICY_KINDS = frozenset(
     {
@@ -54,7 +55,7 @@ GENERIC_MUTABLE = {
 class GenericPolicyTransaction:
     @asynccontextmanager
     async def generic_policy_change(
-        self, tenant_id, *, action, actor_user_id, request_id
+        self, tenant_id, *, action, actor_user_id, request_id, activation=None
     ):
         try:
             self._check(locked=True)
@@ -76,9 +77,35 @@ class GenericPolicyTransaction:
                 }
             ):
                 raise _order_error()
+            actor_tenant = tenant_id
+            if activation is not None:
+                # Only a platform activation that already changed the locked
+                # tenant in this transaction can seed its first publication.
+                if (
+                    type(activation) is not ControlAudit
+                    or activation.tenant.tenant_id != 0
+                    or activation.tenant.actor_user_id != actor_user_id
+                    or tenant_id == 0
+                    or action != "publish"
+                    or self._role_change is None
+                    or self._role_change["tenant_id"] != tenant_id
+                    or self._mutations.get(tenant_id) != 1
+                ):
+                    raise _order_error()
+                activation.assert_request(
+                    tenant=activation.tenant,
+                    actor_user_version=activation.actor_user_version,
+                    permission="platform:tenant:activate",
+                    target_tenant_id=tenant_id,
+                    operation="tenant.activate",
+                )
+                self.assert_held(
+                    *activation.existing, ResourceKey(K.TENANT, None, tenant_id)
+                )
+                actor_tenant = activation.tenant.tenant_id
             self.assert_held(
                 ResourceKey(K.FIELD_POLICY_HEAD, tenant_id, tenant_id),
-                ResourceKey(K.USER, tenant_id, actor_user_id),
+                ResourceKey(K.USER, actor_tenant, actor_user_id),
             )
             self._generic = {
                 "tenant_id": tenant_id,

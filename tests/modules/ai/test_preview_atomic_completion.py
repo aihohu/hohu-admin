@@ -403,6 +403,7 @@ async def test_invalid_proposal_rolls_back_preview_batch(preview_case, monkeypat
         "commit_after",
         "late_authority",
         "missing_after",
+        "display",
     ],
 )
 async def test_real_export_file_and_database_completion_faults(
@@ -485,7 +486,13 @@ async def test_real_export_file_and_database_completion_faults(
     # Historical source epochs are deliberately checked only before apply.
     monkeypatch.setattr(ai_execution_candidate, "_authorize_live", authorize)
     preview.deps.signal_event = approve
-    committed = failure in {"none", "commit_after", "missing_after"}
+    committed = failure in {"none", "commit_after", "missing_after", "display"}
+    if failure == "display":
+        from app.modules.ai.service.authorization_chat_candidate import chat_candidate
+
+        recover = chat_candidate.recover
+        interrupted = AsyncMock(side_effect=TimeoutError())
+        monkeypatch.setattr(chat_candidate, "recover", interrupted)
     try:
         if committed:
             result = await executor.execute_tool(
@@ -524,6 +531,29 @@ async def test_real_export_file_and_database_completion_faults(
             next(iter(preview.storage._store))
         )
         assert owner.operation_id == str(action.action_id) and owner.role == "export"
+        if failure == "display":
+            from app.db.authorization_http import get_authorization_runtime
+            from app.modules.ai.models.message import AiMessage
+
+            interrupted.assert_awaited()
+            monkeypatch.setattr(chat_candidate, "recover", recover)
+            await get_authorization_runtime().recovery.repair_display_page()
+            async with AsyncSessionLocal() as db:
+                cards = await db.scalar(
+                    select(AiMessage.tool_calls).where(
+                        AiMessage.tenant_id == action.tenant_id,
+                        AiMessage.conversation_id == action.conversation_id,
+                        AiMessage.trace_id == action.trace_id,
+                        AiMessage.role == "assistant",
+                    )
+                )
+                assert any(
+                    c["tool_call_id"] == action.execute_tool_call_id
+                    and c["ok"]
+                    and c["result"]["exportId"] == export_ids[0]
+                    for c in cards
+                )
+            assert len(calls) == len(preview.storage._store) == 1
         if failure == "missing_after":
             from app.core.exceptions import BusinessRuleException
             from app.modules.system.service.user_export_service import (

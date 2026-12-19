@@ -24,6 +24,7 @@ from app.modules.ai.api import confirm as confirm_module
 from app.modules.ai.models.operation_log import AiOperationLog
 from app.modules.ai.models.prepared_action import AiPreparedAction
 from app.modules.ai.schemas.confirm import ConfirmRequest
+from tests.async_signals import wait_for_signal
 from tests.fixture_session import FixtureSessionLocal as AsyncSessionLocal
 from tests.modules.ai.pg_fault_proxy import CommitFault, PgFaultProxy
 from tests.modules.ai.test_atomic_prepared_completion import (
@@ -366,7 +367,7 @@ async def test_silent_commit_ack_loss_has_bounded_response(
         started = time.monotonic()
         request = asyncio.create_task(approve_via(case, factory))
         try:
-            await asyncio.wait_for(faults[0].reached.wait(), 8)
+            await faults[0].wait_for_fault(request)
             # COMMIT succeeded on PostgreSQL. The application has received
             # neither CommandComplete nor EOF, so only its own budget can end it.
             state = await observe(case)
@@ -414,6 +415,9 @@ async def process_run(case, tmp_path, mode, *, proxy=None, fault=None, reject=Fa
             host="127.0.0.1", port=proxy.listen_port
         ).render_as_string(hide_password=False)
     events = []
+    ready = asyncio.Event()
+    result = asyncio.Event()
+    started = time.monotonic()
     with (tmp_path / f"{mode}-stderr.txt").open("wb") as errors:
         process = await asyncio.create_subprocess_exec(
             sys.executable,
@@ -431,8 +435,15 @@ async def process_run(case, tmp_path, mode, *, proxy=None, fault=None, reject=Fa
                 if not line.startswith(b"{"):
                     continue
                 value = json.loads(line)
+                value["elapsed"] = round(time.monotonic() - started, 3)
                 events.append(value)
-                if value["event"] == "arm":
+                if value["event"] == "ready":
+                    ready.set()
+                elif value["event"] == "result":
+                    assert ready.is_set(), "Worker returned a result before ready"
+                    result.set()
+                elif value["event"] == "arm":
+                    assert ready.is_set(), "Worker armed a fault before ready"
                     proxy.arm(value["pid"], fault)
                     process.stdin.write(b"armed\n")
                     await process.stdin.drain()
@@ -440,22 +451,14 @@ async def process_run(case, tmp_path, mode, *, proxy=None, fault=None, reject=Fa
         receiver = asyncio.create_task(receive())
         killed = False
         try:
+            # Cold imports, tool validation and authentication precede the
+            # recovery call. EOF or a failed receiver must end either wait.
+            await wait_for_signal(ready, receiver, f"{mode} worker ready", seconds=60)
             if fault:
-                reached = asyncio.create_task(fault.reached.wait())
-                exited = asyncio.create_task(process.wait())
-                try:
-                    await asyncio.wait(
-                        {reached, exited},
-                        timeout=30,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    assert reached.done(), (
-                        "Worker exited or timed out before COMMIT fault"
-                    )
-                finally:
-                    reached.cancel()
-                    exited.cancel()
-                    await asyncio.gather(reached, exited, return_exceptions=True)
+                await wait_for_signal(
+                    fault.reached, receiver, f"{fault.stage} COMMIT fault", seconds=30
+                )
+                assert not result.is_set(), "Worker returned before process termination"
                 worker_pid = next(e["pid"] for e in events if e["event"] == "started")
                 # Windows venv redirectors may have a different PID. Terminate
                 # only the PID reported over this child's private stdout pipe.
@@ -464,19 +467,24 @@ async def process_run(case, tmp_path, mode, *, proxy=None, fault=None, reject=Fa
                 await asyncio.wait_for(process.wait(), 10)
                 fault.release.set()
             else:
-                assert await asyncio.wait_for(process.wait(), 30) == 0
+                await wait_for_signal(result, receiver, "recovery result", seconds=30)
+                assert await asyncio.wait_for(process.wait(), 10) == 0
             await asyncio.wait_for(receiver, 5)
         finally:
             if fault:
                 fault.release.set()
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
-            receiver.cancel()
-            await asyncio.gather(receiver, return_exceptions=True)
-    (tmp_path / f"{mode}-events.json").write_text(
-        json.dumps({"killed": killed, "events": events}, indent=2), encoding="utf8"
-    )
+            try:
+                if process.returncode is None:
+                    process.stdin.close()
+                    process.kill()
+                    await asyncio.wait_for(process.wait(), 10)
+            finally:
+                receiver.cancel()
+                await asyncio.gather(receiver, return_exceptions=True)
+                (tmp_path / f"{mode}-events.json").write_text(
+                    json.dumps({"killed": killed, "events": events}, indent=2),
+                    encoding="utf8",
+                )
     return events
 
 
@@ -547,7 +555,7 @@ async def test_live_uncommitted_transaction_keeps_recovery_unknown(
     ):
         request = asyncio.create_task(approve_via(case, factory))
         try:
-            await asyncio.wait_for(faults[0].reached.wait(), 8)
+            await faults[0].wait_for_fault(request)
             started = time.monotonic()
             outcome = await confirm_module.reconcile_prepared_completion(
                 case.confirmation_id, tenant=case.tenant
@@ -614,13 +622,18 @@ async def test_server_processing_commit_keeps_recovery_unknown(
             ) as (_, factory, faults):
                 request = asyncio.create_task(approve_via(case, factory))
                 try:
-                    await asyncio.wait_for(faults[0].sent.wait(), 5)
+                    await faults[0].wait_for_arm(request)
+                    await wait_for_signal(
+                        faults[0].sent, request, "COMMIT sent", seconds=5
+                    )
                     pid = faults[0].backend_pid
                     async with asyncio.timeout(3):
                         while True:
                             waiting = await gate.scalar(
                                 text(
-                                    "SELECT wait_event FROM pg_stat_activity WHERE pid = :pid"
+                                    "SELECT wait_event FROM pg_stat_activity "
+                                    "WHERE pid = :pid AND pg_backend_pid() "
+                                    "= ANY(pg_blocking_pids(pid))"
                                 ),
                                 {"pid": pid},
                             )
@@ -647,7 +660,9 @@ async def test_server_processing_commit_keeps_recovery_unknown(
                         text("SELECT pg_advisory_unlock(:key)"), {"key": case.action_id}
                     )
                     await gate.commit()
-                    await asyncio.wait_for(faults[0].reached.wait(), 3)
+                    await wait_for_signal(
+                        faults[0].reached, request, "COMMIT acknowledged", seconds=3
+                    )
                     faults[0].release.set()
                     assert (await asyncio.wait_for(request, 8)).data.status == "running"
                     state = await observe(case)
@@ -691,7 +706,7 @@ async def test_committed_result_stays_unknown_when_primary_unreachable(
         faults,
     ):
         request = asyncio.create_task(approve_via(case, factory))
-        await asyncio.wait_for(faults[0].reached.wait(), 8)
+        await faults[0].wait_for_fault(request)
         proxy.unavailable = True
         faults[0].release.set()
         response = await asyncio.wait_for(request, 12)

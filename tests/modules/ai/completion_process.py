@@ -110,6 +110,7 @@ async def main(request):
             await db.rollback()
         if request["mode"] == "recover":
             # No prior owner, row version, result or in-memory claim supplied.
+            emit({"event": "ready"})
             result = await confirm_module.reconcile_prepared_completion(
                 request["confirmation_id"], tenant=tenant
             )
@@ -117,6 +118,7 @@ async def main(request):
         else:
             async with AsyncSessionLocal() as db:
                 actor = await authenticated_actor(db, tenant=tenant)
+                emit({"event": "ready"})
                 result = await confirm_module.confirm_tool(
                     ConfirmRequest(
                         confirmation_id=request["confirmation_id"], action="approve"

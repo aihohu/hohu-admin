@@ -1142,7 +1142,7 @@ class _Transaction(GenericPolicyTransaction):
 
     @asynccontextmanager
     async def role_permissions(self, tenant_id):
-        """A menu aggregate may share the following field publication's B advance."""
+        """Menu edits or first activation share the field publication's B advance."""
         try:
             self._check(locked=True)
             self._require_exclusive_tenant(tenant_id)

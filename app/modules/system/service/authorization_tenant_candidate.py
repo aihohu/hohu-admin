@@ -1,5 +1,6 @@
 """Planned tenant registry writers; no legacy lock or transaction fallback."""
 
+from contextlib import nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -19,11 +20,13 @@ from app.core.exceptions import (
     BusinessRuleException,
     NotFoundException,
 )
+from app.core.field_policy.qualification import read_server_qualification
 from app.core.id_generator import next_id
 from app.core.tenant import normalize_tenant_code
 from app.db.authorization_plan_session import _order_error
 from app.db.authorization_system_owner import require_candidate_session
 from app.modules.platform.schemas import PlatformTenantOut
+from app.modules.system.field_policy.ordinary_catalog import production_catalog
 from app.modules.system.models.tenant import Tenant
 from app.modules.system.service.authorization_control_identity import (
     ControlAudit,
@@ -37,6 +40,10 @@ from app.modules.system.service.authorization_transaction_service import (
     authorization_transactions,
 )
 from app.modules.system.service.generic_tenant_policy import prepare_new_tenant_policy
+from app.modules.system.service.initial_tenant_policy import (
+    plan_initial_publication,
+    publish_initial_policy,
+)
 from app.modules.system.service.tenant_lifecycle_service import (
     _tenant_fingerprint,
     hash_tenant_idempotency_key,
@@ -165,6 +172,10 @@ class TenantControlCandidate:
                 "Hosted Tenant 激活发布闸未开启",
                 error_code="PLATFORM_TENANT_ACTIVATION_DISABLED",
             )
+        catalog = qualification = None
+        if operation == "tenant.activate":
+            catalog = production_catalog()
+            qualification = read_server_qualification(catalog=catalog)
         with bounded_authorization_reads(db):
             async with authorization_transactions.scope(
                 db, tenants=_barriers(tenant.tenant_id, target_tenant_id)
@@ -177,6 +188,11 @@ class TenantControlCandidate:
                     system=True,
                 )
                 before = await _tenant_row(db, target_tenant_id)
+                initial = None
+                if operation == "tenant.activate" and before["bootstrap_version"] >= 1:
+                    initial = await plan_initial_publication(
+                        db, tx, before, audit, catalog, qualification
+                    )
                 await tx.lock(
                     LockPlan(
                         existing=tuple(
@@ -184,9 +200,10 @@ class TenantControlCandidate:
                                 identity.keys
                                 + audit.existing
                                 + (_target_key(target_tenant_id),)
+                                + (initial.locks.existing if initial else ())
                             )
                         ),
-                        new=audit.new,
+                        new=audit.new + (initial.locks.new if initial else ()),
                     )
                 )
                 await assert_identity(db, identity)
@@ -213,13 +230,21 @@ class TenantControlCandidate:
                     changes = {"status": "1", "lifecycle_state": "active"}
                 else:
                     changes = {"status": "2", "lifecycle_state": "disabled"}
-                async with tx.aggregate(target_tenant_id):
-                    await tx.update_held(
-                        _target_key(target_tenant_id),
-                        changes,
-                        expected={"row_version": current["row_version"]},
-                    )
-                await audit.append(tx, {"tenantId": str(target_tenant_id)})
+                summary = {"tenantId": str(target_tenant_id)}
+                async with (
+                    tx.role_permissions(target_tenant_id) if initial else nullcontext()
+                ):
+                    async with tx.aggregate(target_tenant_id):
+                        await tx.update_held(
+                            _target_key(target_tenant_id),
+                            changes,
+                            expected={"row_version": current["row_version"]},
+                        )
+                    if initial:
+                        summary["initialManifestDigest"] = await publish_initial_policy(
+                            db, tx, initial, audit, catalog
+                        )
+                await audit.append(tx, summary)
                 result = await _tenant_row(db, target_tenant_id)
         return self._result(result, replayed=False, http_result=http_result)
 

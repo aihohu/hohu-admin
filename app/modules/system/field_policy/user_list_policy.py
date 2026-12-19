@@ -91,6 +91,11 @@ def user_list_roles(roles):
     )
 
 
+def initial_admin_policy():
+    """First draft only. Never infer a password grant from a role at runtime."""
+    return {**DEFAULT, "export": [], "sensitive": {"create": ["password"]}}
+
+
 def with_contact_defaults(policy, contacts=CONTACTS):
     """Materialize the masked read grant when creating a new revision."""
     if policy["mode"] != "restrict_selected" or not contacts:

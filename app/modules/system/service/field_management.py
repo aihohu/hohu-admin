@@ -46,6 +46,7 @@ from app.modules.system.field_policy.user_list_policy import (
     MODE_OBJECTS,
     editor_accesses,
     editor_defaults,
+    initial_admin_policy,
     load_policy_rules,
     module_default_policy,
     object_uses,
@@ -374,7 +375,18 @@ async def editor_role_functions(db, tenant, role_id, codes, extra_codes=()):
 
 
 async def object_mode_editor(
-    db, tx, tenant, catalog, role_id, object_id, rules, list_policy, head, objects
+    db,
+    tx,
+    tenant,
+    catalog,
+    role_id,
+    object_id,
+    rules,
+    list_policy,
+    head,
+    objects,
+    *,
+    initial_user_draft=False,
 ):
     uses = object_uses(catalog, object_id)
     if policy := MODULE_POLICIES.get(object_id):
@@ -404,6 +416,8 @@ async def object_mode_editor(
     relation_requirements = {}
     unavailable = {}
     if user:
+        if initial_user_draft and super_role:
+            list_policy = initial_admin_policy()
         # The import owner requires explicit permission codes even for R_SUPER.
         import_granted = user_policy.IMPORT_REQUIREMENTS <= assigned
         for purpose in uses:
@@ -873,9 +887,11 @@ async def prepare_management(
                 422, "部门联系方式仅支持掩码读取", error_code="FIELD_POLICY_INVALID"
             )
     list_policy = rules.get("list_policy") if isinstance(rules, dict) else None
+    initial_user_draft = False
     if object_id == "system.user" and (not base or base["archived_at"] is not None):
         list_policy = DEFAULT
-        # Only suggest ordinary export columns for the first installation draft.
+        # Suggest ordinary export columns and the initial admin's password input
+        # only in the first installation draft.
         # An omitted purpose in a saved policy or an older client stays omitted.
         if (
             operation == "object"
@@ -883,6 +899,9 @@ async def prepare_management(
             and head["active_manifest_id"] is None
             and head["function_field_defaults"]
         ):
+            initial_user_draft = (
+                not head["ever_enforced"] and head["rollout_state"] == "preparing"
+            )
             list_policy = {**DEFAULT, "export": []}
     if (
         operation in {"preview", "publish"}
@@ -936,6 +955,7 @@ async def prepare_management(
                 editor_policy,
                 head,
                 objects,
+                initial_user_draft=initial_user_draft,
             )
         return wire(
             common

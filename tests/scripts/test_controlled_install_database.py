@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+from uuid import uuid4
 
 import openpyxl
 import pytest
@@ -249,6 +250,148 @@ async def assert_initial_management(client):
     assert task["rowCount"] == 1
     download = await client.get("/system/user/export/" + task["exportId"] + "/download")
     assert download.status_code == 200 and download.content == exported.content
+    await assert_initial_user_creation(client)
+
+
+async def assert_initial_user_creation(client):
+    form = await client.post("/system/user/write-form", json={})
+    assert form.status_code == 200
+    permissions = form.json()["data"]
+    assert permissions["canSubmit"], permissions
+    assert "password" in permissions["fields"]
+    roles = (await client.get("/system/role/list")).json()["data"]["records"]
+    ordinary = next(r for r in roles if r["roleCode"] == "R_USER")
+    for name, extra in (
+        ("firstlocal", {}),
+        ("firstmember", {"roleIds": [ordinary["roleId"]]}),
+    ):
+        created = await client.post(
+            "/system/user/add",
+            json={
+                "userName": name,
+                "nickname": name,
+                "password": "New-Account-123!",
+                "status": "1",
+                **extra,
+            },
+        )
+        assert created.status_code == 200, created.json().get("errorCode")
+        listing = await client.get("/system/user/list", params={"userName": name})
+        (record,) = listing.json()["data"]["records"]
+        assert record["userName"] == name
+        assert "password" not in record and "hashedPassword" not in record
+        assert "New-Account-123!" not in listing.text + created.text
+
+    admin = next(r for r in roles if r["roleCode"] == "R_SUPER")
+    path = "/system/field-policy/roles/{}/objects/system.user".format(admin["roleId"])
+    doc = (await client.get(path)).json()["data"]
+    policy = doc["listPolicy"]
+    assert policy["sensitive"].pop("create") == ["password"]
+    draft = {
+        "expectedVersion": doc["headVersion"],
+        "expectedBindingVersion": doc["bindingVersion"],
+        "catalogDigest": doc["catalogDigest"],
+        "rules": doc["listRemainder"],
+        "listPolicy": policy,
+    }
+    preview = await client.post(path + "/preview", json=draft)
+    assert preview.status_code == 200
+    assert (await client.post("/system/user/write-form", json={})).json()["data"][
+        "canSubmit"
+    ]
+    saved = await client.post(
+        path + "/revisions",
+        json={
+            **draft,
+            "previewDigest": preview.json()["data"]["previewDigest"],
+            "requestId": str(uuid4()),
+            "reason": "Revoke initial password creation",
+        },
+    )
+    assert saved.status_code == 200
+    denied = await client.post(
+        "/system/user/add",
+        json={"userName": "afterrevoke", "password": "New-Account-123!", "status": "1"},
+    )
+    assert (denied.status_code, denied.json()["errorCode"]) == (
+        403,
+        "FIELD_POLICY_DENIED",
+    )
+    assert not (await client.post("/system/user/write-form", json={})).json()["data"][
+        "canSubmit"
+    ]
+    current = (await client.get(path)).json()["data"]["listPolicy"]
+    assert not current["sensitive"].get("create")
+
+
+async def assert_hosted_tenant_access(client, monkeypatch):
+    monkeypatch.setattr(install.ops.settings, "TENANT_MODE", "hosted")
+    monkeypatch.setattr(install.ops.settings, "TENANT_HOSTED_LOGIN_ENABLED", True)
+
+    async def platform(path, payload=None):
+        response = await client.post(
+            "/platform/" + path,
+            json=payload,
+            headers={
+                "X-Platform-Reason": "Verify hosted tenant installation",
+                "X-Platform-Ticket": "INSTALL-TEST",
+                "X-Correlation-ID": str(uuid4()),
+                "Idempotency-Key": str(uuid4()),
+            },
+        )
+        assert response.status_code == 200, (path, response.json().get("errorCode"))
+        return response.json()["data"]
+
+    tenant = await platform(
+        "tenants", {"tenantCode": "install-lab", "tenantName": "Install lab"}
+    )
+    provider = await platform(
+        "ai/providers",
+        {
+            "providerCode": "openai",
+            "name": "Local test",
+            "apiKey": "test-only-unusable",
+        },
+    )
+    model = await platform(
+        "ai/providers/" + provider["providerId"] + "/models",
+        {"name": "local-install-test", "capabilities": ["text"]},
+    )
+    prefix = "tenants/" + tenant["tenantId"]
+    password = "New-Tenant-123!"
+    await platform(
+        prefix + "/bootstrap",
+        {"defaultModelId": model["modelId"], "adminPassword": password},
+    )
+    assert (await platform(prefix + "/activate"))["enabled"]
+    source = (
+        await client.get("/system/user/list", params={"userName": "admin"})
+    ).json()
+    (original,) = source["data"]["records"]
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://localhost"
+    ) as other:
+        login = await other.post(
+            "/auth/login",
+            json={
+                "tenantCode": "install-lab",
+                "userName": "admin",
+                "password": password,
+            },
+        )
+        assert login.status_code == 200
+        other.headers["Authorization"] = "Bearer " + login.json()["data"]["token"]
+        for path in ("/auth/getUserInfo", "/auth/getUserRoutes", "/system/user/list"):
+            response = await other.get(path)
+            assert response.status_code == 200, (path, response.json().get("errorCode"))
+        (admin,) = response.json()["data"]["records"]
+        assert admin["userName"] == "admin" and admin["userId"] != original["userId"]
+        assert (await other.get("/platform/tenants")).status_code == 403
+        # Reuse both usernames. The source tenant revoked password creation above.
+        await assert_initial_user_creation(other)
+    assert not (await client.post("/system/user/write-form", json={})).json()["data"][
+        "canSubmit"
+    ]
 
 
 @pytest.mark.parametrize("bootstrap", [True, False])
@@ -323,6 +466,8 @@ async def test_install_and_explicit_resume_preserve_data_and_application_access(
             if bootstrap:
                 title = document.json()["data"]["role"]
                 assert title["roleName"] and title["roleCode"] and title["dataScope"]
+                with monkeypatch.context() as hosted:
+                    await assert_hosted_tenant_access(client, hosted)
     async with writer.connect() as db:
         assert (
             await db.scalar(text("SELECT version_num FROM alembic_version"))
@@ -356,14 +501,26 @@ async def test_install_and_explicit_resume_preserve_data_and_application_access(
 
 
 @pytest.mark.parametrize(
-    "failure", ["migration", "seed", "occupied", "unknown-revision", "inflight"]
+    "failure",
+    ["migration", "seed", "occupied", "unknown-revision", "inflight", "missing-admin"],
 )
 async def test_real_failures_keep_database_closed_without_success_receipt(
     deployment_database, tmp_path, monkeypatch, failure
 ):
     admin, writer, role, _ = deployment_database
-    bootstrap = failure != "unknown-revision"
-    if failure == "occupied":
+    bootstrap = failure not in {"unknown-revision", "missing-admin"}
+    if failure == "missing-admin":
+        await initialize_governed_old_schema(writer)
+        async with writer.begin() as db:
+            await db.execute(
+                Menu.__table__.update()
+                .where(
+                    Menu.tenant_id == 0,
+                    Menu.permission == "system:role:field-policy-activate",
+                )
+                .values(permission=None)
+            )
+    elif failure == "occupied":
         async with writer.begin() as db:
             await db.execute(text("CREATE TABLE retained (id integer)"))
     elif failure == "unknown-revision":
@@ -391,8 +548,11 @@ async def test_real_failures_keep_database_closed_without_success_receipt(
         await inflight.execute(text("SELECT 1"))
     try:
         args = options(tmp_path, role, monkeypatch, admin, bootstrap=bootstrap)
-        with pytest.raises((BusinessException, RuntimeError)):
+        with pytest.raises((BusinessException, RuntimeError)) as rejected:
             await install.run(args)
+        if failure == "missing-admin":
+            assert rejected.value.error_code == "FIELD_POLICY_ADMIN_PREFLIGHT_REQUIRED"
+            assert not (tmp_path / "policy-prepare.json").exists()
         assert not (tmp_path / "install.json").exists()
         await assert_closed(admin, writer, tmp_path)
         assert (

@@ -125,7 +125,7 @@ async def executor_contexts(committed_test_database):  # noqa: F811
 
 
 @pytest.fixture(autouse=True)
-async def clean_env(monkeypatch, executor_contexts):
+async def clean_env(monkeypatch, executor_contexts, _auxiliary_db_connections):
     """每个测试前：重建 redis_client + 清 Redis + reset hitl_manager + 清本轮测试日志。
 
     ai_operation_log 不能用 TRUNCATE（会清掉生产 AI 审计日志）。所有测试代码

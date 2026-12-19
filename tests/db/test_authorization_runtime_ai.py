@@ -139,13 +139,13 @@ async def test_global_agent_revocation_and_ai_execution_serialize(
                 revoke() if revoke_first else execute(), name="first-owner"
             )
         )
-        await asyncio.wait_for(gate.entered.wait(), 1.5)
+        await gate.wait_entered(tasks[0])
         tasks.append(
             asyncio.create_task(
                 execute() if revoke_first else revoke(), name="second-owner"
             )
         )
-        await gate.assert_blocked(plain)
+        await gate.assert_blocked(plain, tasks[1])
         gate.release.set()
         results = await asyncio.gather(*tasks)
         ai_result = results[1] if revoke_first else results[0]

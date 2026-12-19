@@ -7,8 +7,9 @@ import time
 from collections import deque
 
 from pydantic import Field, ValidationError
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
+from app.constants import STATUS_ENABLED, SUPER_ADMIN_ROLE_CODE
 from app.core.exceptions import BusinessException
 from app.core.security import verify_password
 from app.core.tenant import TenantContext, require_tenant_runtime_enabled
@@ -139,57 +140,87 @@ async def credential_identity(sessions, payload):
     return found[0]
 
 
+def _preparation_administrators():
+    required = tuple(
+        f"system:role:field-policy-{action}" for action in ("view", "edit", "activate")
+    )
+    targets = (
+        select(Tenant.tenant_id)
+        .where((Tenant.status == STATUS_ENABLED) | (Tenant.bootstrap_version >= 1))
+        .order_by(Tenant.tenant_id)
+        .limit(1025)
+        .cte("targets")
+    )
+    # Keep the small set of eligible accounts separate from the permission
+    # joins. Planning multiple nested EXISTS was dominating cold installations.
+    admins = (
+        select(User.tenant_id, User.user_id)
+        .select_from(targets)
+        .join(Role, Role.tenant_id == targets.c.tenant_id)
+        .join(
+            user_roles,
+            (user_roles.c.tenant_id == Role.tenant_id)
+            & (user_roles.c.role_id == Role.role_id),
+        )
+        .join(
+            User,
+            (User.tenant_id == user_roles.c.tenant_id)
+            & (User.user_id == user_roles.c.user_id),
+        )
+        .where(
+            Role.role_code == SUPER_ADMIN_ROLE_CODE,
+            Role.status == STATUS_ENABLED,
+            User.status == STATUS_ENABLED,
+        )
+        .cte("admins")
+        .prefix_with("MATERIALIZED")
+    )
+    # Codes may come from different enabled roles of this same user.
+    # As in collect_user_permission_codes, menu visibility is independent.
+    manageable = (
+        select(admins.c.tenant_id)
+        .select_from(admins)
+        .join(
+            user_roles,
+            (user_roles.c.tenant_id == admins.c.tenant_id)
+            & (user_roles.c.user_id == admins.c.user_id),
+        )
+        .join(
+            Role,
+            (Role.tenant_id == user_roles.c.tenant_id)
+            & (Role.role_id == user_roles.c.role_id),
+        )
+        .join(
+            role_menus,
+            (role_menus.c.tenant_id == Role.tenant_id)
+            & (role_menus.c.role_id == Role.role_id),
+        )
+        .join(
+            Menu,
+            (Menu.tenant_id == role_menus.c.tenant_id)
+            & (Menu.menu_id == role_menus.c.menu_id),
+        )
+        .where(Role.status == STATUS_ENABLED, Menu.permission.in_(required))
+        .group_by(admins.c.tenant_id, admins.c.user_id)
+        .having(func.count(Menu.permission.distinct()) == len(required))
+        .distinct()
+        .subquery()
+    )
+    return (
+        select(
+            targets.c.tenant_id, manageable.c.tenant_id.is_not(None).label("manageable")
+        )
+        .outerjoin(manageable, manageable.c.tenant_id == targets.c.tenant_id)
+        .order_by(targets.c.tenant_id)
+    )
+
+
 async def require_preparation_administrators(sessions):
     """No generic head or marker may be created before the upgrade has an administrator."""
     async with asyncio.timeout(5):
         async with sessions() as db:
             await db.execute(text("SET LOCAL statement_timeout = '2s'"))
-            base_roles = (
-                select(Role.role_id)
-                .join(
-                    user_roles,
-                    (user_roles.c.role_id == Role.role_id)
-                    & (user_roles.c.tenant_id == Role.tenant_id),
-                )
-                .where(
-                    user_roles.c.user_id == User.user_id,
-                    Role.tenant_id == User.tenant_id,
-                    Role.status == "1",
-                )
-            )
-            predicates = [base_roles.where(Role.role_code == "R_SUPER").exists()]
-            for suffix in ("view", "edit", "activate"):
-                predicates.append(
-                    base_roles.join(
-                        role_menus,
-                        (role_menus.c.role_id == Role.role_id)
-                        & (role_menus.c.tenant_id == Role.tenant_id),
-                    )
-                    .join(
-                        Menu,
-                        (Menu.menu_id == role_menus.c.menu_id)
-                        & (Menu.tenant_id == Role.tenant_id),
-                    )
-                    .where(
-                        Menu.permission == f"system:role:field-policy-{suffix}",
-                    )
-                    .exists()
-                )
-            manageable = (
-                select(User.user_id)
-                .where(
-                    User.tenant_id == Tenant.tenant_id, User.status == "1", *predicates
-                )
-                .exists()
-            )
-            rows = (
-                await db.execute(
-                    select(Tenant.tenant_id, manageable.label("manageable"))
-                    .where((Tenant.status == "1") | (Tenant.bootstrap_version >= 1))
-                    .order_by(Tenant.tenant_id)
-                    .limit(1025)
-                )
-            ).all()
+            rows = (await db.execute(_preparation_administrators())).all()
             await db.rollback()
     if not rows or len(rows) > 1024 or any(not row.manageable for row in rows):
         raise BusinessException(

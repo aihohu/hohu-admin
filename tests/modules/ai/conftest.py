@@ -71,6 +71,21 @@ def _reset_redis_client() -> None:
 
 
 @pytest.fixture
+async def _auxiliary_db_connections():
+    """AI settings use the runtime engine even with fake Redis or a scoped tool DB."""
+    try:
+        yield
+    finally:
+        # Dispose while the loop that opened the asyncpg connections is alive.
+        # Disposing a pool alone cannot release a connection still checked out.
+        pool = engine.pool
+        borrowed = pool.checkedout()
+        await engine.dispose()
+        assert borrowed == 0, "An AI settings connection was not returned"
+        assert pool.checkedin() == 0
+
+
+@pytest.fixture
 async def db_session() -> AsyncSession:
     """每个测试独立 session，结束后强制 rollback 外层事务（绝不落库）。
 
