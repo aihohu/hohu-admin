@@ -181,12 +181,13 @@ async def _project_prepared_completion(
     try:
         async with asyncio.timeout(1):
             await runtime.chat.recover(tenant=tenant, confirmation_id=confirmation_id)
-    except Exception:
+    except Exception as exc:
         # This transaction can only repair display facts. Its ACK uncertainty
         # neither erases a business terminal nor permits executing it again.
         display_failed = True
         logger.warning(
-            "Prepared completion display unavailable confirmation_id=%s",
+            "Prepared completion display unavailable (%s) confirmation_id=%s",
+            type(exc).__name__,
             confirmation_id,
         )
     with suppress(Exception):

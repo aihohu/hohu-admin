@@ -789,7 +789,7 @@ class ChatCandidate:
                 expected={"deleted_at": None},
             )
 
-    async def recover(self, db, tx, *, tenant, confirmation_id):
+    async def recover(self, db, tx, *, tenant, confirmation_id, repair_action_id=None):
         reference = await lifecycle_candidate.reference(
             db, confirmation_id, tenant=tenant
         )
@@ -812,6 +812,7 @@ class ChatCandidate:
             tool_calls=[],
             agent_code=reference.agent_code,
             recovery_confirmation_id=confirmation_id,
+            repair_action_id=repair_action_id,
         )
 
     async def recover_orphan(self, db, tx, *, tenant, confirmation_id):
@@ -862,6 +863,7 @@ class ChatCandidate:
         projection_dependency_message_ids=(),
         recovery_confirmation_id=None,
         recovery_log=None,
+        repair_action_id=None,
     ):
         if (
             type(content) is not str
@@ -914,6 +916,12 @@ class ChatCandidate:
             or not source.is_active
         ):
             raise _order_error()
+        if repair_action_id is not None and (
+            type(repair_action_id) is not int
+            or tenant.source != "platform_control"
+            or recovery_confirmation_id is None
+        ):
+            raise _order_error()
         actions, logs = await self._facts(
             db, tenant, conversation_id, source_id=source_id, trace_id=trace_id
         )
@@ -934,6 +942,11 @@ class ChatCandidate:
                 raise _order_error()
             if content or tool_calls or action.agent_code != agent_code:
                 raise _order_error()
+            if repair_action_id is not None and (
+                action.action_id != repair_action_id
+                or action.user_id != tenant.actor_user_id
+            ):
+                raise _order_error()
             tool_calls = [{"tool_call_id": action.execute_tool_call_id}]
         protected, unknown, lineages = await chat_run_finalizer._protected_cards(
             db,
@@ -953,6 +966,17 @@ class ChatCandidate:
             protected[action.execute_tool_call_id] = card
             if lineage is not None:
                 lineages.append(lineage)
+        if repair_action_id is not None:
+            # A hidden, unknown or unverifiable result must not create an empty
+            # assistant or displace an existing authorized message.
+            target = protected.get(action.execute_tool_call_id)
+            if (
+                unknown
+                or any(card is None for card in protected.values())
+                or not target
+                or target.get("ok") is not (action.status == "succeeded")
+            ):
+                return None
         if recovery_log is not None:
             log = next((v for v in logs.values() if v.log_id == recovery_log[0]), None)
             if (
@@ -1154,6 +1178,13 @@ class ChatCandidate:
             message.parent_message_id != source_id or message.agent_code != agent_code
         ):
             raise _order_error()
+        if repair_action_id is not None and message is not None:
+            if not message.is_active or any(
+                card.get("tool_call_id") == action.execute_tool_call_id
+                and card.get("ok") is (action.status == "succeeded")
+                for card in message.tool_calls or ()
+            ):
+                return None
         if message is not None:
             prior_dependencies = (
                 result_projection_service.projection_dependency_message_ids(message)

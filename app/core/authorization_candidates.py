@@ -1888,7 +1888,13 @@ _COMPLETION_ENTRIES = (
     ),
     (
         "app.db.authorization_ai_owner.AIAuthorizationOwner",
-        ("expire_page", "sweep_page", "observe_cached", "orphan_cached"),
+        (
+            "expire_page",
+            "sweep_page",
+            "repair_display_page",
+            "observe_cached",
+            "orphan_cached",
+        ),
         "owner",
         "S",
         ("S",),

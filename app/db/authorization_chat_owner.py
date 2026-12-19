@@ -235,9 +235,14 @@ class ChatOwner:
     async def finalize(self, **request):
         return await self._run("finalize", request)
 
-    async def recover(self, *, tenant, confirmation_id):
+    async def recover(self, *, tenant, confirmation_id, repair_action_id=None):
         return await self._run(
-            "recover", {"tenant": tenant, "confirmation_id": confirmation_id}
+            "recover",
+            {
+                "tenant": tenant,
+                "confirmation_id": confirmation_id,
+                "repair_action_id": repair_action_id,
+            },
         )
 
     async def messages(self, **request):
@@ -401,7 +406,7 @@ class ChatOwner:
                 "routing_context",
                 "delivery_check",
                 "delivery_probe",
-            } or (operation == "finish_operation" and not result):
+            } or (operation in {"finish_operation", "recover"} and not result):
                 await rollback_authorization_session(db)
             else:
                 await commit_authorization_session(db)

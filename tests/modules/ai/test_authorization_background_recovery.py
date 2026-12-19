@@ -192,10 +192,11 @@ async def test_recovery_cache_effects_follow_only_known_completion(
     assert display.await_count == (1 if ack == "known" else 0)
 
 
+@pytest.mark.parametrize("background", [False, True])
 @pytest.mark.parametrize("revoked", [False, True])
 @pytest.mark.parametrize("readonly", [False, True])
 async def test_recovered_display_rechecks_current_authority(
-    pending_case, revoked, readonly
+    pending_case, revoked, readonly, background
 ):
     factory, plain, case = pending_case
     async with plain() as db:
@@ -258,6 +259,9 @@ async def test_recovered_display_rechecks_current_authority(
                 .values(status="2", auth_version=9)
             )
             await db.commit()
+    if background:
+        await AIAuthorizationOwner(factory).repair_display_page()
+    elif revoked:
         with pytest.raises(BusinessException):
             await ChatOwner(factory).recover(
                 tenant=case.tenant, confirmation_id=case.action.confirmation_id
@@ -335,6 +339,7 @@ async def test_periodic_scan_finishes_startup_pages_before_normal_scan(monkeypat
     cutoff = datetime.now(UTC)
     owner = SimpleNamespace(
         cutoff=AsyncMock(return_value=cutoff),
+        repair_display_page=AsyncMock(side_effect=[23, TimeoutError(), None]),
         sweep_page=AsyncMock(
             side_effect=[
                 RecoveryPage((RecoveryItem(0, 1, "unknown"),), (0, 1)),
@@ -347,6 +352,7 @@ async def test_periodic_scan_finishes_startup_pages_before_normal_scan(monkeypat
         lifecycle, "get_authorization_runtime", lambda: SimpleNamespace(recovery=owner)
     )
     monkeypatch.setattr(lifecycle, "_recovery_after", None)
+    monkeypatch.setattr(lifecycle, "_display_before", 123)
     monkeypatch.setattr(lifecycle, "_recovery_startup_before", None)
     platform = PlatformContext(
         0,
@@ -379,6 +385,86 @@ async def test_periodic_scan_finishes_startup_pages_before_normal_scan(monkeypat
     assert [c["startup_before"] for c in calls] == [cutoff, cutoff, None]
     assert [c["startup"] for c in calls] == [True, True, False]
     owner.cutoff.assert_awaited_once()
+    cursors = [c.kwargs["before"] for c in owner.repair_display_page.await_args_list]
+    assert cursors == [None, 23, 23]
+
+
+async def test_display_scan_bounds_discovery_and_advances_past_failed_rows(
+    pending_case, monkeypatch
+):
+    factory, plain, _ = pending_case
+    async with plain() as db:
+        original = (
+            (await db.execute(select(AiPreparedAction.__table__))).mappings().one()
+        )
+        await db.execute(
+            insert(AiPreparedAction.__table__),
+            [
+                dict(
+                    original,
+                    action_id=10_000 + i,
+                    confirmation_id=f"scan-{i}",
+                    execute_tool_call_id=f"tool-{i}",
+                    status="succeeded",
+                )
+                for i in range(300)
+                if 10_000 + i != original.action_id
+            ],
+        )
+        await db.commit()
+    attempted, statements = [], []
+
+    async def denied(_self, *, tenant, confirmation_id, repair_action_id):
+        attempted.append((tenant.tenant_id, confirmation_id, repair_action_id))
+        raise TimeoutError()
+
+    def observe(_connection, _cursor, sql, *_args):
+        statements.append(sql)
+
+    monkeypatch.setattr(ChatOwner, "recover", denied)
+    engine = plain.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        owner = AIAuthorizationOwner(factory)
+        cursor = await owner.repair_display_page()
+        assert cursor == 10_297
+        assert attempted == [(0, f"scan-{i}", 10_000 + i) for i in (299, 298, 297)]
+        assert len(statements) == 2
+        attempted.clear()
+        statements.clear()
+        assert await owner.repair_display_page(before=cursor) == 10_294
+        assert [a[2] for a in attempted] == [10_296, 10_295, 10_294, 10_299]
+        assert len(statements) == 4
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)
+
+
+async def test_nonconvertible_legacy_card_cannot_poison_display_page(
+    pending_case, monkeypatch
+):
+    factory, plain, case = pending_case
+    async with plain() as db, db.begin():
+        action = await db.scalar(select(AiPreparedAction))
+        action.status = "succeeded"
+        db.add(
+            AiMessage(
+                tenant_id=action.tenant_id,
+                conversation_id=action.conversation_id,
+                parent_message_id=action.source_user_message_id,
+                trace_id=action.trace_id,
+                role="assistant",
+                agent_code=action.agent_code,
+                content="prior",
+                # PostgreSQL JSON allows escaped NUL. JSONB does not.
+                tool_calls=[{"tool_call_id": "other", "text": "\x00"}],
+            )
+        )
+    # A failed batch hint can still be checked by the normal locked verifier.
+    repair = AsyncMock()
+    monkeypatch.setattr(ChatOwner, "recover", repair)
+    await AIAuthorizationOwner(factory).repair_display_page()
+    repair.assert_awaited_once()
+    assert repair.await_args.kwargs["repair_action_id"] == case.action.action_id
 
 
 @pytest.mark.parametrize("corrupt", [False, True])

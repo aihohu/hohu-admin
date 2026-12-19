@@ -238,9 +238,17 @@ async def test_confirm_context_lock_timeout_is_bounded_and_executes_nothing(
         assert response.data.status == "running"
         assert "请勿重新办理" in response.msg
         assert case.calls == []
-    assert (await approve(case)).data.status == "succeeded"
+    completed = await approve(case)
+    assert completed.data.status == "succeeded"
     assert_success(case, await observe(case))
-    assert len((await observe(case))["history"]) == 1
+    if "显示同步暂未完成" in completed.msg:
+        # Display has its own one-second deadline. Exercise the recovery path
+        # only on an explicit deferred response, never resubmit an approval.
+        await confirm_module.get_authorization_runtime().recovery.repair_display_page()
+    state = await observe(case)
+    assert_success(case, state)
+    ((card,),) = state["history"]
+    assert card["tool_call_id"] == case.tool_call_id and card["ok"] is True
 
 
 async def test_running_owner_is_fenced_before_handler_entry(

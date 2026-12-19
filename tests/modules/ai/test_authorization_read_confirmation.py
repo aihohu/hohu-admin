@@ -177,6 +177,22 @@ async def test_read_confirmation_commit_uncertainty_never_claims_success(
         assert (stored.result_data is not None) == committed
     if committed:
         monkeypatch.setattr(owner_module, "commit_authorization_session", commit)
+        # An unknown ACK can leave the verified read without a history card.
+        # Recover it before any repeated confirmation can mask the gap.
+        await get_authorization_runtime().recovery.repair_display_page()
+        async with AsyncSessionLocal() as db:
+            cards = await db.scalar(
+                select(AiMessage.tool_calls).where(
+                    AiMessage.tenant_id == action.tenant_id,
+                    AiMessage.conversation_id == action.conversation_id,
+                    AiMessage.trace_id == action.trace_id,
+                    AiMessage.role == "assistant",
+                )
+            )
+            assert [c["tool_call_id"] for c in cards if c["ok"]] == [
+                action.execute_tool_call_id
+            ]
+        assert len(calls) == 1
         async with AsyncSessionLocal() as db:
             actor = await authenticated_actor(db, tenant=preview_case.deps.tenant)
             response = await confirm_module.confirm_tool(

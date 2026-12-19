@@ -51,9 +51,9 @@ async def race(monkeypatch, plain, first, second, pause_sql):
     tasks = []
     try:
         tasks.append(asyncio.create_task(first(), name="first-owner"))
-        await asyncio.wait_for(gate.entered.wait(), 1.5)
+        await gate.wait_entered(tasks[0])
         tasks.append(asyncio.create_task(second(), name="second-owner"))
-        await gate.assert_blocked(plain)
+        await gate.assert_blocked(plain, tasks[1])
         assert not tasks[1].done()
         gate.release.set()
         return await asyncio.gather(*tasks, return_exceptions=True)

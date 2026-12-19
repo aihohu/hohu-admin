@@ -52,6 +52,7 @@ async def _tenant_context(
 
 
 _recovery_after: tuple[int, int] | None = None
+_display_before: int | None = None
 _recovery_startup_before: datetime | None = None
 _recovery_scan_lock = asyncio.Lock()
 
@@ -61,13 +62,14 @@ async def cleanup_prepared_actions_on_startup(
     redis: Redis, *, platform: PlatformContext, expired_only: bool = False
 ) -> int:
     """Advance one bounded page; periodic calls finish the startup snapshot."""
-    global _recovery_after, _recovery_startup_before
+    global _recovery_after, _recovery_startup_before, _display_before
     _require_platform(platform)
     async with _recovery_scan_lock:
         owner = get_authorization_runtime().recovery
         if not expired_only and _recovery_startup_before is None:
             _recovery_startup_before = await owner.cutoff()
             _recovery_after = None
+            _display_before = None
         page = await owner.sweep_page(
             after=_recovery_after,
             startup=_recovery_startup_before is not None,
@@ -78,6 +80,10 @@ async def cleanup_prepared_actions_on_startup(
         _recovery_after = page.next_cursor
         if _recovery_after is None:
             _recovery_startup_before = None
+        try:
+            _display_before = await owner.repair_display_page(before=_display_before)
+        except Exception as exc:
+            logger.warning("AI display scan deferred (%s)", type(exc).__name__)
         return sum(item.changed for item in page.items)
 
 

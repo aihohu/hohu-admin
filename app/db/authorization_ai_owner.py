@@ -6,7 +6,19 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import select, tuple_
+from sqlalchemy import (
+    BigInteger,
+    String,
+    and_,
+    cast,
+    column,
+    or_,
+    select,
+    tuple_,
+    values,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.exc import DBAPIError
 
 from app.core.authorization_plan import LockPlan, TenantLock, TransactionBudget
 from app.core.tenant import TenantContext
@@ -15,6 +27,8 @@ from app.db.authorization_owner import (
     rollback_authorization_session,
 )
 from app.db.authorization_plan_session import _order_error
+from app.modules.ai.models.conversation import AiConversation
+from app.modules.ai.models.message import AiMessage
 from app.modules.ai.models.prepared_action import AiPreparedAction
 from app.modules.ai.service.authorization_recovery_candidate import (
     ai_recovery_candidate,
@@ -51,6 +65,91 @@ class RecoveryItem:
 class RecoveryPage:
     items: tuple[RecoveryItem, ...]
     next_cursor: tuple[int, int] | None
+
+
+def _display_scan(before, limit):
+    # Page the PK *before* inspecting assistant JSON. Sparse gaps must not cause
+    # a scan of every completed action. The result carries only untrusted hints.
+    query = select(
+        AiPreparedAction.action_id,
+        AiPreparedAction.tenant_id,
+        AiPreparedAction.user_id,
+        AiPreparedAction.confirmation_id,
+        AiPreparedAction.conversation_id,
+        AiPreparedAction.source_user_message_id,
+        AiPreparedAction.trace_id,
+        AiPreparedAction.execute_tool_call_id,
+        AiPreparedAction.status,
+    )
+    if before is not None:
+        query = query.where(AiPreparedAction.action_id < before)
+    page = query.order_by(AiPreparedAction.action_id.desc()).limit(limit).subquery()
+    a = page.c
+    return (
+        select(
+            page,
+            Tenant.tenant_code,
+            Tenant.row_version,
+            and_(
+                a.status.in_(("succeeded", "failed", "expired", "rejected")),
+                AiConversation.user_id == a.user_id,
+                AiConversation.deleted_at.is_(None),
+                AiMessage.is_active.is_(True),
+                AiMessage.role == "user",
+                AiMessage.trace_id == a.trace_id,
+            ).label("eligible"),
+        )
+        .select_from(page)
+        .outerjoin(Tenant, Tenant.tenant_id == a.tenant_id)
+        .outerjoin(
+            AiConversation,
+            and_(
+                AiConversation.tenant_id == a.tenant_id,
+                AiConversation.conversation_id == a.conversation_id,
+            ),
+        )
+        .outerjoin(
+            AiMessage,
+            and_(
+                AiMessage.tenant_id == a.tenant_id,
+                AiMessage.conversation_id == a.conversation_id,
+                AiMessage.message_id == a.source_user_message_id,
+            ),
+        )
+        .order_by(a.action_id.desc())
+    )
+
+
+def _covered_displays(expected):
+    # Parameterized JSON fragments keep discovery on the read-only SQL path.
+    # No card body crosses the connection, including for a revoked recipient.
+    hints = values(
+        column("action_id", BigInteger),
+        column("tenant_id", BigInteger),
+        column("conversation_id", BigInteger),
+        column("trace_id", String),
+        column("card", JSONB),
+        name="hints",
+    ).data(expected)
+    return (
+        select(hints.c.action_id)
+        .select_from(hints)
+        .join(
+            AiMessage,
+            and_(
+                AiMessage.tenant_id == hints.c.tenant_id,
+                AiMessage.conversation_id == hints.c.conversation_id,
+                AiMessage.trace_id == hints.c.trace_id,
+                AiMessage.role == "assistant",
+            ),
+        )
+        .where(
+            or_(
+                AiMessage.is_active.is_(False),
+                cast(AiMessage.tool_calls, JSONB).contains(hints.c.card),
+            )
+        )
+    )
 
 
 class AIAuthorizationOwner:
@@ -247,6 +346,103 @@ class AIAuthorizationOwner:
             if items and (len(items) != len(rows) or len(rows) == limit)
             else None,
         )
+
+    async def _display_rows(self, before, limit):
+        async with self.factory() as db:
+            try:
+                with bounded_authorization_reads(db):
+                    async with asyncio.timeout(5):
+                        rows = (await db.execute(_display_scan(before, limit))).all()
+                        hints = [
+                            (
+                                row.action_id,
+                                row.tenant_id,
+                                row.conversation_id,
+                                row.trace_id,
+                                [
+                                    {
+                                        "tool_call_id": row.execute_tool_call_id,
+                                        "ok": row.status == "succeeded",
+                                    }
+                                ],
+                            )
+                            for row in rows
+                            if row.eligible and row.tenant_code is not None
+                        ]
+                        missing = {hint[0] for hint in hints}
+                        if hints:
+                            try:
+                                missing.difference_update(
+                                    await db.scalars(_covered_displays(hints))
+                                )
+                            except DBAPIError as exc:
+                                # JSON can contain escaped NUL or numbers outside
+                                # JSONB's range. Roll back this read and let each
+                                # locked repair check presence independently.
+                                if getattr(exc.orig, "sqlstate", None) not in {
+                                    "22P05",
+                                    "22003",
+                                    "22P02",
+                                }:
+                                    raise
+                        return rows, missing
+            finally:
+                await rollback_authorization_session(db)
+
+    async def _repair_display(self, row):
+        from app.db.authorization_chat_owner import ChatOwner  # noqa: PLC0415
+
+        try:
+            tenant = TenantContext(
+                row.tenant_id,
+                row.tenant_code,
+                row.user_id,
+                row.row_version,
+                "platform_control",
+            )
+            await ChatOwner(self.factory).recover(
+                tenant=tenant,
+                confirmation_id=row.confirmation_id,
+                repair_action_id=row.action_id,
+            )
+        except Exception as exc:
+            logger.warning("AI display repair deferred (%s)", type(exc).__name__)
+
+    async def repair_display_page(self, *, before=None):
+        """Advance independently of expiration. Never approve, fence or replay."""
+        if before is not None and (type(before) is not int or not 0 <= before < 2**63):
+            raise _order_error()
+        # Always advance the historical cursor, even past denied or corrupt
+        # actions. Reserve space for recent completions during a long sweep.
+        limit = 256 if before is None else 224
+        rows, missing = await self._display_rows(before, limit)
+        deadline = asyncio.get_running_loop().time() + 5
+        attempts = 0
+
+        cursor = rows[-1].action_id if len(rows) == limit else None
+        for row in rows:
+            if row.action_id not in missing:
+                continue
+            await self._repair_display(row)
+            attempts += 1
+            if attempts >= 3 or asyncio.get_running_loop().time() >= deadline:
+                cursor = row.action_id
+                break
+        if before is not None and asyncio.get_running_loop().time() < deadline:
+            recent, missing = await self._display_rows(None, 32)
+            for row in recent:
+                if (
+                    row.action_id < before
+                    or asyncio.get_running_loop().time() >= deadline
+                ):
+                    break
+                if row.action_id not in missing:
+                    continue
+                await self._repair_display(row)
+                attempts += 1
+                if attempts >= 4:
+                    break
+        return cursor
 
     async def observe_cached(self, *, tenant_id, user_id, confirmation_id, redis):
         if (

@@ -297,11 +297,11 @@ async def test_upload_and_rest_revoke_observe_database_wait_both_orders(
     )
     second = None
     try:
-        await asyncio.wait_for(gate.entered.wait(), 5)
+        await gate.wait_entered(first)
         second = asyncio.create_task(
             upload() if revoke_first else revoke(), name="second-owner"
         )
-        await gate.assert_blocked(plain)
+        await gate.assert_blocked(plain, second)
         assert not second.done()
         gate.release.set()
         responses = await asyncio.wait_for(asyncio.gather(first, second), 5)

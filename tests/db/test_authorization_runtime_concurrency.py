@@ -16,6 +16,7 @@ from app.modules.system.models.role import Role
 from app.modules.system.models.user import User
 from app.modules.system.schemas.role import RoleUpdate
 from app.modules.system.schemas.user import UpdateProfile, UserUpdate
+from tests.async_signals import wait_for_signal
 from tests.modules.system.test_authorization_system_candidate import (
     TENANT,
     epoch,
@@ -70,10 +71,22 @@ class CommitGate:
             ):
                 self.second_sql.set()
 
-    async def assert_blocked(self, plain):
-        await asyncio.wait_for(self.second_sql.wait(), 1.5)
+    async def wait_entered(self, first):
+        # Admission includes authorization, input preparation and the real DML.
+        # There is no contender yet, so no database wait edge to observe.
+        await wait_for_signal(
+            self.entered, first, "first owner before COMMIT", seconds=15
+        )
+
+    async def assert_blocked(self, plain, second):
+        await wait_for_signal(
+            self.second_sql, second, "second owner lock SQL", seconds=15
+        )
         async with plain() as db, asyncio.timeout(1.5):
             while True:
+                if second.done():
+                    second.result()
+                    raise AssertionError("Second owner finished without a lock wait")
                 blockers = await db.scalar(
                     select(func.pg_blocking_pids(self.pids["second-owner"]))
                 )
@@ -159,13 +172,13 @@ async def test_revocation_and_system_write_have_both_serial_orders(
                 revoke() if revoke_first else write(), name="first-owner"
             )
         )
-        await asyncio.wait_for(gate.entered.wait(), 1.5)
+        await gate.wait_entered(tasks[0])
         tasks.append(
             asyncio.create_task(
                 write() if revoke_first else revoke(), name="second-owner"
             )
         )
-        await gate.assert_blocked(plain)
+        await gate.assert_blocked(plain, tasks[1])
         assert not tasks[1].done()
         gate.release.set()
         results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -204,7 +217,7 @@ async def test_unrelated_tenant_can_commit_while_first_tenant_is_held(
         name="first-owner",
     )
     try:
-        await asyncio.wait_for(gate.entered.wait(), 1.5)
+        await gate.wait_entered(task)
         async with asyncio.timeout(1.5):
             await runtime.system(
                 tenant=TenantContext(1, "plan-1", 102, 1, "access_token"),
@@ -244,7 +257,7 @@ async def test_cancelled_waiter_leaves_no_write_or_epoch(system_sessions, monkey
                 name="first-owner",
             )
         )
-        await asyncio.wait_for(gate.entered.wait(), 1.5)
+        await gate.wait_entered(tasks[0])
         tasks.append(
             asyncio.create_task(
                 runtime.system(
@@ -256,7 +269,7 @@ async def test_cancelled_waiter_leaves_no_write_or_epoch(system_sessions, monkey
                 name="second-owner",
             )
         )
-        await gate.assert_blocked(plain)
+        await gate.assert_blocked(plain, tasks[1])
         tasks[1].cancel()
         with pytest.raises(asyncio.CancelledError):
             await tasks[1]
