@@ -1,9 +1,11 @@
 """Release metadata regressions; no application services or network required."""
 
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -135,6 +137,32 @@ class PrepareReleaseTests(unittest.TestCase):
         result = self.run_tool()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("End.", self.notes.read_text(encoding="utf-8"))
+
+    def test_delivery_notes_match_controlled_install(self):
+        version = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))[
+            "project"
+        ]["version"]
+        if version != "0.2.0":
+            self.skipTest("0.2.0 installation contract")
+        notes = runpy.run_path(str(TOOL))["prepare"](ROOT, "v" + version)
+        controller = (ROOT / "tools/ops/controlled_install.py").read_text("utf-8")
+        revision = controller.split('REVISION = "', 1)[1].split('"', 1)[0]
+        self.assertIn(f"`{revision}`", notes)
+        self.assertIn("--no-migrate", notes)
+        self.assertNotIn("0.1.6 upgrades", notes)
+        self.assertIn("empty database", notes)
+
+    def test_first_install_entry_points(self):
+        for filename in ("README.md", "README.zh_CN.md"):
+            with self.subTest(filename):
+                text = (ROOT / filename).read_text("utf-8")
+                self.assertIn("docs/CONTROLLED-INSTALL.md", text)
+                self.assertNotRegex(text, r"(?m)^hohu (?:deploy|init)\s*$")
+        guide = (ROOT / "docs/CONTROLLED-INSTALL.md").read_text("utf-8")
+        override = "deploy/controlled/docker-compose.override.yml"
+        self.assertIn(override, guide)
+        self.assertTrue((ROOT / override).is_file())
+        self.assertIn("结束准备会话", guide)
 
 
 if __name__ == "__main__":

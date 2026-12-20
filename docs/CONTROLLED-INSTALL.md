@@ -1,20 +1,72 @@
-# 0.2 受控安装与 CLI 交接
+# HoHu 0.2.0 独立安装与恢复
 
-本文适用于 Backend/Web 0.2.0 候选。最终支持的来源、镜像、平台与 CLI 组合以正式产品 `release.json` 为准；版本元数据和源码测试不能替代最终产物验收。
+新装从空数据库开始，无需部署 0.1.6。使用同版本 Backend 和 Web。已发布镜像、CLI 组合、支持平台及升级来源以产品 `release.json` 为准。控制器能识别历史迁移节点，不代表已支持从对应版本升级。
 
-CLI 0.1.16 使用 `hohu deploy`，不读取产品清单，也不自动生成停写证明。其默认 migrator 在迁移后执行裸 `python -m scripts.init_db`；0.2 的初始化要求维护 inventory，因此不能直接使用这一默认步骤。保留已发布 CLI，通过以下宿主受控准备和显式启动交接安装。无需新增部署平台；直接启动与 Docker Compose 都使用现有维护控制器。
+## 1. 选择启动方式
 
-CLI 使用独立 Python 虚拟环境，安装固定版本 `python -m pip install "hohu==0.1.16"`，再用 `hohu --version` 核验。记录发布包来源、哈希及该环境依赖；不要用本地 CLI main checkout 或未固定版本的安装结果代替已验收包。CLI 的 Python 最低版本为3.10，与下述 Backend 控制器环境分别管理。
+| 方式 | 安装前 | 恢复准入后 |
+| --- | --- | --- |
+| 直接启动 | 准备配套源码、服务环境和原后台地址 | 通过现有方式启动 API、调度器和普通 Web |
+| Docker Compose | 生成 CLI 项目，安装本版本的覆盖文件，固定镜像 | 在同一项目执行 `hohu deploy --no-migrate` |
 
-## 前置条件
+两种方式均在宿主执行下文的 `prepare` 和 `resume`。CLI 0.1.16 默认迁移会先运行 Alembic，再执行不带维护清单的初始化脚本。使用默认命令可能让数据库停留在已迁移但未初始化的状态。不要在 0.2.0 空库上运行 `hohu init`、裸 `hohu deploy` 或单独的 seed。
 
-- 使用与目标 Backend 相同完整 SHA 的只读源码和锁定依赖，设置准确的 `RELEASE_BUILD_SHA`。控制器需要 Python >=3.12；Compose 控制器在宿主使用 Docker CLI，不在普通 API 容器内挂 Docker socket。
-- 管理员先建立目标数据库与一个独立、非 superuser 的应用角色，赋予该角色目标数据库及 `public` schema 的迁移权限。API/scheduler 使用这个应用角色；宿主 `AUTHORIZATION_MAINTENANCE_DATABASE_URL` 使用独立管理身份，连接同一目标数据库。不要把维护 URL、维护密码放进应用的共享 `.env`。
-- 新装准备空数据库，禁止先启动应用；设置受控的 `AUTHORIZATION_MAINTENANCE_PASSWORD` 作为初始管理员密码。升级接受 `d01010100101`、`e0204a000001`、`e020f1200001`、`e020f2a00001`、`e020f2b00001`、`e020f2c00001`、`e020f3a00001`、`e020f3b00001`、`e020ac100003` 或当前 `e020ac100006`；已合并的开发中间版本按[数据库迁移说明](DATABASE-MIGRATIONS.md)先升级至保留节点。此入口只支持单应用数据库角色。
-- 备份配套数据库、公开/私有文件、原密钥、配置和撤权事实。旧 API、scheduler、API 内 AI 恢复/过期任务、维护脚本及外部写者全部纳入清点；用户入口保持维护状态。
-- 控制目录由维护人员保护，直接启动实例与宿主控制器共享正确的运行登记目录。每次新操作保留之前证据，不能通过删除 `stop.json` 或失败回执来绕过恢复检查。
+### 共用前置条件
 
-维护 inventory 与 [授权维护协议](AUTHORIZATION-MAINTENANCE.md) 的入口共用。新装文件使用以下结构，替换实际部署名、完整 Backend SHA 和应用角色；字符串占位符不是有效资格。
+- 使用匹配 Backend 完整提交的源码和锁定依赖，控制器需要 Python 3.12 或更高版本。按配套 Web 提交准备普通生产构建目录，包含 `policy-preparation.json` 及列出的资源。使用已核验的产物，记录两个提交 SHA 和镜像摘要。可从已固定的 Web 镜像提取 /usr/share/nginx/html，作为准备命令的 /protected/web-dist，确保该目录直接包含清单。
+- 准备 PostgreSQL 和 Redis。使用独立的非超级用户应用角色，授予目标空库及 public schema 的迁移权限。宿主、API 和 scheduler 的 `DATABASE_URL` 应指向同一个业务库，使用同一应用角色。控制器只支持一个应用角色。
+- 在宿主设置 `RELEASE_BUILD_SHA`、`FIELD_POLICY_QUALIFICATION_FILE`、应用连接、存储、租户模式和密钥。资格须与当前构建、目录和迁移匹配，见[身份交接与资格](FIELD-POLICY-MANAGEMENT.md)。无有效资格时停止安装，不得伪造或借用其他构建的资格。
+- 仅在宿主的维护进程提供 `AUTHORIZATION_MAINTENANCE_DATABASE_URL` 和新装所需的 `AUTHORIZATION_MAINTENANCE_PASSWORD`。前者使用独立管理身份连接同一业务库，后者为初始 admin 密码。不要写入 CLI 项目或普通应用共享的 .env。
+- 建立受保护的控制目录，供控制器与实际应用使用。备份数据库、文件、密钥、配置和撤权记录。准备期间关闭用户流量，禁止其他写者或旧实例进入。不要将 Docker socket 挂到普通 API 容器。
+
+### Compose 项目准备
+
+仅在选择 Compose 时执行。本例使用外部 PostgreSQL 15、Redis 7 和已验证的 Linux 镜像。CLI 自带的数据库与缓存镜像是另一组版本。准备好 Docker Compose 和独立的 Python 3.10+ 虚拟环境，核对 CLI 包来源及摘要。以下示例使用 POSIX shell，先将 `BACKEND_ROOT` 设为目标 Backend 源码绝对路径。
+
+```bash
+python -m pip install "hohu==0.1.16"
+hohu --version
+mkdir hohu-020
+cd hohu-020
+hohu deploy init
+cp "$BACKEND_ROOT/deploy/controlled/docker-compose.override.yml" .hohu/deploy/
+```
+
+使用[版本配套覆盖文件](../deploy/controlled/docker-compose.override.yml)。仅在安装该文件后，误用默认 migrator 才会在 DDL 前被拒绝。它不能替代宿主回执校验。不要覆盖已有项目的自定义配置。
+
+在生成的 `.hohu/deploy/.env` 中逐项设置或替换下列值，保留唯一项目名及模板要求的其他随机密钥。移除模板中的 HOHU_ADMIN_PASSWORD，初始密码由宿主单独提供。不要重复定义同名变量。路径使用容器引擎宿主上的绝对路径。以下为示意，实际值从已核验的发布记录及部署环境取得。
+
+```dotenv
+ENABLE_POSTGRES=false
+ENABLE_REDIS=false
+ENABLE_NGINX=false
+ENABLE_SSL=false
+WEB_PORT=127.0.0.1:9527
+TENANT_MODE=single
+TENANT_HOSTED_LOGIN_ENABLED=false
+HOHU_PLATFORM=linux/amd64
+HOHU_BACKEND_REPO=<后端镜像仓库，不带标签或摘要>
+HOHU_BACKEND_SHA256=<后端镜像摘要的64位十六进制部分>
+HOHU_WEB_REPO=<Web镜像仓库，不带标签或摘要>
+HOHU_WEB_SHA256=<Web镜像摘要的64位十六进制部分>
+RELEASE_BUILD_SHA=<Backend完整40位提交>
+HOHU_CONTROL_DIR=/protected/control
+HOHU_QUALIFICATION_FILE=/protected/qualification.json
+HOHU_DATA_NETWORK=<已连接业务数据库和缓存的专用Docker网络>
+DATABASE_URL=postgresql+asyncpg://hohu_app:<编码后的密码>@postgres:5432/hohu
+REDIS_HOST=redis
+REDIS_PORT=6379
+REDIS_DB=0
+REDIS_PASSWORD=<缓存密码>
+```
+
+- 生产环境使用实际外部服务地址，示例中的 postgres 与 redis 是专用网络的服务别名。宿主控制器使用宿主可达的同一组服务地址。两个应用进程共享控制目录，资格文件以只读方式挂载。确认应用运行用户对控制目录及持久化文件目录的访问权限。
+- 预先按 `仓库@sha256:摘要` 拉取两个镜像，核对平台和源码标记。覆盖文件将迁移器、API 与 scheduler 锁定到同一 Backend，Web 单独固定，禁止拉取替代镜像和自动重启。避免在终端或日志中输出带凭据的完整 Compose 配置。
+- 复核宿主环境没有覆盖项目变量。后台默认由 Web 内置 Nginx 提供，示例仅发布回环端口。Hosted 必须选择相应的 Web 构建并同步配置后端，登记模型服务前验证允许域名的解析能力。
+
+## 2. 在宿主准备空库
+
+使用独立的安装清单 `/protected/install.json`。替换实际部署标识、完整提交和应用角色。直接启动将 mode 改为 `direct`。有旧进程或已初始化的数据库不可使用 bootstrap，参见下方维护路径。
 
 ```json
 {
@@ -29,50 +81,51 @@ CLI 使用独立 Python 虚拟环境，安装固定版本 `python -m pip install
 }
 ```
 
-升级文件删除 `bootstrap`，加入真实 `processes`。Compose 使用 `{"mode":"compose","project":"实际项目名","services":{"实际服务名":["64位实际容器ID"]}}`，必须列全该项目的应用写者，不能只登记一台 API。直接启动的 manifest.mode 为 `direct`，processes 为 `{"mode":"direct","identities":[{"pid":实际PID,"birth":"实际进程出生标识"}]}`；使用既有进程身份采集工具，不能手编 birth。普通 Ctrl+C 或 compose down 的退出状态不是可信证据。
-
-## 准备、恢复 admission 与启动
-
-以下命令由维护者在目标 Backend checkout 的锁定环境执行。文件路径属于本次受控部署，不使用其他项目的 inventory。
+回到目标 Backend 源码目录及其锁定环境，将 `WEB_SOURCE_SHA` 设为匹配 Web 的完整提交。以下命令会保持运行，等待在普通后台完成准备。
 
 ```bash
-# 新装：空库检查、固定迁移、bootstrap seed；成功仍保持关闭
 python -m tools.ops.controlled_install prepare \
   --bootstrap --inventory /protected/install.json --control-dir /protected/control \
-  --policy-web-directory /protected/web-dist --policy-web-commit <web-sha>
-
-# 升级/再次同步种子：使用实际旧进程 inventory，省略 --bootstrap
-python -m tools.ops.controlled_install prepare \
-  --inventory /protected/upgrade.json --control-dir /protected/control \
-  --policy-web-directory /protected/web-dist --policy-web-commit <web-sha>
+  --policy-web-directory /protected/web-dist --policy-web-commit "$WEB_SOURCE_SHA" \
+  --policy-port 9527 --console-origin http://127.0.0.1:9527
 ```
 
-两者是替代路径，不连续执行。控制器先持有数据库维护锁，预热两条连接并关闭新连接，停止旧进程、禁重启及观察数据库在途事务；迁移复用原连接，以应用角色运行。迁移失败不执行 seed。成功返回 `prepared-admission-closed`，生成独占的 `control/install.json` 回执，绑定 build、数据库、目标 revision、模式和停写记录摘要。数据库新连接仍被拒绝，程序不会启动 CLI、API 或 scheduler。
+控制器保持两条受控连接，关闭新连接并核验数据库在途事务，使用应用角色迁移至 `e020ac100006` 并执行初始化。迁移失败不执行初始化。若使用 HTTPS 代理，保持原后台地址和 Host，将整个后台暂时指向控制器，并把 `--console-origin` 替换为真实 HTTPS 来源。
 
-确认迁移/seed回执和配套产物后，等待最后一个维护 permit 超过30秒，再显式恢复数据库 admission；bootstrap 模式必须与 prepare 一致：
+## 3. 在同一后台完成准备
+
+1. 在示例地址 `http://127.0.0.1:9527` 登录，使用 admin 和宿主设置的初始密码。进入「角色管理」，点击角色行「权限配置」。正常业务入口此时仍然关闭。
+2. 核对字段权限，按需要填写理由，依次执行「预览变更」「保存草稿」「查看发布范围」「确认发布范围」「检查生效条件」「确认生效」。逐一核对需要激活的租户。
+3. 点击「返回角色列表」，在列表上方选择「结束准备会话」并确认。等待宿主命令成功退出，确认返回 `prepared-admission-closed`，并核验控制目录的 `install.json` 回执。仅看到界面提示或进程停止不足以恢复准入。
+
+以上为维护步骤。日常业务中，已启用角色保存且策略生效的租户在同一角色行修改菜单和字段权限，点击「保存」后生效，无需再次发布整租户清单。
+
+## 4. 恢复准入并启动
+
+核对回执、实际数据库、构建及停写状态，等待最后一次维护许可超过 30 秒。保持用户流量隔离，使用同一安装清单和控制目录执行以下命令。
 
 ```bash
 python -m tools.ops.controlled_install resume \
   --bootstrap --inventory /protected/install.json --control-dir /protected/control
 ```
 
-升级使用原 upgrade.json 并省略 `--bootstrap`。回执缺失、篡改、build或模式不同、旧进程仍活跃、目标库存在连接或permit未过期均拒绝。成功仅恢复数据库 admission，不恢复用户流量、进程或重启策略。数据库 admission 的重新开放必须与旧实例/旧凭据的运维隔离配合，不能让旧版本重新进入。
+确认返回 `admission-restored`。命令只恢复数据库准入，不启动服务。回执不匹配、写者仍可运行、后台任务未退出、存在在途连接或预备事务时，停止交接并检查原因。
 
-在独立项目执行 `hohu deploy init` 后，人工 Compose override 固定 db-migrator/API/scheduler 的同一 Backend digest、Web digest及已验收基础设施，设置实际平台与 `pull_policy: never`。不要把完整 digest 放进仍拼接 `:IMAGE_TAG` 的变量。发布前的候选优先 `linux/amd64`、PG15/Redis7；CLI 默认 PG18/Redis8.6 不属于同一验收组合。准备并核验全部镜像，记录 Compose 最终配置和实际镜像 ID；不要打印包含秘密的展开配置。
-
-仅在上述 prepare、resume 及镜像预检都成功后，从 CLI 项目目录启动：
+直接启动按现有配置启动配套进程。Compose 在完成上述核验后，切换回 CLI 项目目录及其虚拟环境执行以下命令。
 
 ```bash
-hohu deploy --source official --no-migrate
+hohu deploy --no-migrate
 ```
 
-这里的 `--no-migrate` 是在必需迁移与 seed 已完成后的交接，不是跳过它们。CLI 本身不校验回执，操作者必须保留关联证据；不能用这个选项绕过失败步骤。保持入口仅供验收；scheduler 使用同一 Backend 镜像的实际 `python -m app.scheduler_worker` 入口，API 内 AI 恢复/过期任务同样纳入维护清点。等待命令不能作为 scheduler 运行或停写证明。直接启动采用同样的 prepare/resume 协议，再用部署方原有启动方式运行配套进程。
+此选项仅用于已完成迁移和初始化的交接。CLI 0.1.16 不读取宿主回执，不能用它跳过准备。核对实际镜像 ID、API、独立 scheduler 的 `python -m app.scheduler_worker` 进程及普通 Web。恢复原代理，保持用户流量隔离直至同一地址登录、初始管理员新增用户、权限读写和撤权核验通过。更换初始密码。
 
-此路径实际迁移执行者是宿主控制器，不会再运行CLI模板的db-migrator容器。该服务配置仍固定到同一Backend引用以防误用，但不能将其声明为已运行的迁移镜像。最终产物验收还须核对宿主源码、迁移、种子与锁定依赖的来源，证明与目标Backend镜像对应，并分别记录控制器运行环境和应用镜像身份。
+## 已有部署与同版本维护
 
-## 失败与恢复
+仅在产品清单明确支持相应来源且已验证恢复方案时执行跨版本升级。控制器接受的迁移节点见[数据库迁移说明](DATABASE-MIGRATIONS.md)。保持备份与故障后的撤权记录一致。维护前清点 API、scheduler、API 内 AI 恢复和过期任务、维护脚本及外部写者。依照[授权维护协议](AUTHORIZATION-MAINTENANCE.md)，使用实际进程身份替换清单中的 bootstrap，记录全部写者和容器 ID。普通 Ctrl+C 或 compose down 不能证明停写。
 
-首次安装及升级统一执行 `prepare`。提供配套普通 Web 构建目录及完整提交 SHA。直接启动时将原后台端口交给仅监听 loopback 的控制器，默认 9527。已有 HTTPS 反向代理时，在受控维护期间将同一后台主机的请求转发到该监听，保留原 Host，并用 `--console-origin` 显式固定浏览器原有的 HTTPS origin。使用原地址登录，进入系统管理 → 角色管理 → 字段权限。升级在 DDL 前核验每个已初始化或启用租户现有的专用管理身份，新装在种子后核验。见[身份交接](FIELD-POLICY-MANAGEMENT.md)。
+再次准备时将 install.json 替换为维护清单，`prepare` 与 `resume` 均省略 `--bootstrap`，其余流程相同。已有库在 DDL 前核验合格管理员，新装在初始化后核验。
+
+## 故障处理与恢复
 
 管理员预检覆盖已启用或已完成引导的租户，包括已引导后停用的租户。每个租户至少要有一个启用账号，拥有启用的 `R_SUPER` 角色和字段权限的查看、编辑、生效三个专用权限码。同一账号的多个启用角色可以共同提供这些权限，不能跨账号或跨租户合并。没有符合条件的租户、租户数超过 1024 或任一租户缺少合格账号时，预检返回 `FIELD_POLICY_ADMIN_PREFLIGHT_REQUIRED`。
 
@@ -84,7 +137,7 @@ hohu deploy --source official --no-migrate
 
 异常、取消、迁移/seed或回执写入失败均不自动恢复 admission，也不自动重试业务或启动服务。`stop.json` 表示维护尚未解除；失败时保持入口隔离，先核对已提交的迁移/seed事实及备份。已迁移但seed未知不能重新当作空库bootstrap；通过现有维护修复协议处理，不能删记录或`stamp head`伪装成功。成功回执只记录这一阶段，不是正式发布资格或镜像正确性的证明。
 
-激活前恢复要求原版本、数据库、文件与密钥配套。激活后不得回接0.1.6后端或直接开放旧备份，须证明撤权/字段策略连续性和故障后的副作用，再向前恢复；详见[数据库迁移与恢复](DATABASE-MIGRATIONS.md)。最终产品仍需实际镜像组合的新装、升级、恢复、旧客户端拒绝与AI写一致性验收。
+激活前恢复要求原版本、数据库、文件与密钥配套。激活后不得回接0.1.6后端或直接开放旧备份，须证明撤权/字段策略连续性和故障后的副作用，再向前恢复；详见[数据库迁移与恢复](DATABASE-MIGRATIONS.md)。正式发布需按实际镜像组合验收独立新装、恢复、旧客户端拒绝与 AI 写一致性。声明升级来源前须另行验收。
 
 ### 普通对象目录扩展
 
