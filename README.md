@@ -40,14 +40,9 @@ This repository contains HoHu's FastAPI backend, including authentication, permi
 
 ## Quick start
 
-The following paths create and run Backend and Web locally. Prepare Git, Python 3.12+, uv, Node.js, pnpm, and reachable PostgreSQL and Redis services for development. See the [development setup guide](https://hohu.org/guide/quick-start.html) for versions and connection configuration.
+Install HoHu 0.2.0 on an empty database. Follow the [controlled installation guide](docs/CONTROLLED-INSTALL.md) to pair Backend and Web with PostgreSQL and Redis. The host controller migrates and seeds the database. Complete tenant setup at the regular console address. No previous release is required.
 
-Install HoHu CLI:
-
-```bash
-uv tool install hohu
-hohu --version
-```
+For development, prepare Git, Python 3.12+, uv, Node.js and pnpm. Web development can use a running backend.
 
 ### Create and develop with AI
 
@@ -59,7 +54,7 @@ npx skills@latest add aihohu/hohu-skills
 
 Select `hohu-project`, `hohu-business-module`, and your coding assistant, such as Claude Code, Cursor, or Codex. Reopen the assistant in that workspace, confirm it recognizes the Skills, and ask:
 
-> Use hohu-project to create my-project with Backend and Web only. Check the development environment and database configuration, initialize and start the project, then report the URLs and verification results.
+> Use hohu-project to create a Backend and Web project. Check versions and prerequisites against the 0.2 controlled installation guide. Preserve existing databases and credentials.
 
 For an existing project, install and use Skills from the common Backend/Web project root. Once the project is running, describe a business feature, for example:
 
@@ -67,48 +62,15 @@ For an existing project, install and use Skills from the common Backend/Web proj
 
 Equipment lending is a development example to implement in your project. Skills provide workflows; they do not replace CLI, database, or development environment installation. Application AI models are configured separately from the coding assistant. See [install Skills](https://hohu.org/guide/cli/skills.html) and [AI-assisted development](https://hohu.org/guide/ai-coding.html).
 
-### Create a project with CLI
+### Sign in and verify
 
-You can also run the commands directly. Select **Backend** and **Frontend** in the creation wizard:
+Use `admin` and the initial password supplied to the host controller. During maintenance, activate the tenant policies in Role Management, return to the role list and finish the preparation session. After the host resumes access and starts the services, verify sign-in, the protected user list and user creation at the same address. Change the initial password.
 
-```bash
-hohu create my-project
-cd my-project
-hohu init
-hohu dev
-```
-
-`hohu init` installs dependencies, prepares the backend `.env`, runs migrations, and synchronizes built-in data. If the first run fails to connect, update PostgreSQL and Redis settings in `hohu-admin/.env` and run `hohu init` again. Keep the generated `SECRET_KEY` and `HOHU_ADMIN_PASSWORD`; repeating initialization preserves existing configuration and user passwords.
-
-### Access the running application
-
-| Entry | Default address |
-| --- | --- |
-| Web application | <http://localhost:9527> |
-| Backend API | <http://127.0.0.1:8000> |
-| Development OpenAPI | <http://127.0.0.1:8000/docs> |
-
-Use the terminal output if ports differ. For first sign-in, use `admin` and the backend `.env` value of `HOHU_ADMIN_PASSWORD`. If you have already changed it, use the updated password. Change the initial password after signing in.
-
-Application AI requires a provider, model, and appropriate authorization. See [AI configuration and operations](https://hohu.org/guide/operations/ai.html).
+Local development defaults are <http://127.0.0.1:9527> for Web, <http://127.0.0.1:8000> for API and <http://127.0.0.1:8000/docs> for the development OpenAPI page. Use the actual configured addresses. See [AI configuration](https://hohu.org/guide/operations/ai.html) for providers and model access.
 
 ## Deployment
 
-Server deployment uses HoHu CLI and Docker Compose. With Docker and Compose ready, initialize image deployment in a dedicated empty directory without creating a source project first:
-
-```bash
-mkdir my-hohu-deploy
-cd my-hohu-deploy
-hohu deploy init
-```
-
-Edit `.hohu/deploy/.env` to select compatible images and configure PostgreSQL, Redis, access ports, and persistent storage. Web/API ports are not published by default. Keep the generated secrets and initial administrator password, configure access, then run:
-
-```bash
-hohu deploy
-```
-
-Deployment runs migrations and synchronizes built-in data. Configure the domain and HTTPS and verify application behavior before launch. See the [deployment guide](https://hohu.org/guide/deploy.html) for new installations and [upgrade, backup, and recovery](https://hohu.org/guide/operations/upgrade.html) for existing instances.
+Follow [controlled installation](docs/CONTROLLED-INSTALL.md) for direct startup or Docker Compose. For Compose, run `hohu deploy init` in a dedicated directory, install the [matching override](deploy/controlled/docker-compose.override.yml) and configure pinned images and storage. With HoHu CLI 0.1.16, run `hohu deploy --no-migrate` only after the host completes both `prepare` and `resume`. The default initialization flow is incompatible with 0.2.0.
 
 ## Technology and related projects
 
