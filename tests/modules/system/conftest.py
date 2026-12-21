@@ -9,7 +9,8 @@ import redis.asyncio as aioredis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import redis as redis_module
-from app.db.session import AsyncSessionLocal, engine
+from app.db.session import engine
+from tests.fixture_session import FixtureSessionLocal as AsyncSessionLocal
 
 
 def _reset_redis_client() -> None:
@@ -53,15 +54,15 @@ async def db_session() -> AsyncSession:
     不做任何 DELETE / TRUNCATE。
     """
     _reset_redis_client()
-    async with engine.connect() as conn:
-        outer = await conn.begin()
-        try:
-            async with AsyncSessionLocal(bind=conn) as session:
-                yield session
-        finally:
-            await outer.rollback()
     try:
+        async with engine.connect() as conn:
+            outer = await conn.begin()
+            try:
+                async with AsyncSessionLocal(
+                    bind=conn, join_transaction_mode="create_savepoint"
+                ) as session:
+                    yield session
+            finally:
+                await outer.rollback()
+    finally:
         await engine.dispose()
-    except RuntimeError as e:
-        if "Event loop is closed" not in str(e):
-            raise

@@ -17,13 +17,15 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
-from app.db.session import AsyncSessionLocal, engine, is_session_quarantined
-from app.modules.ai.agents.gateway import atomic_execution
+from app.db import authorization_http
+from app.db.authorization_owner import _QUARANTINED
+from app.db.session import engine, is_session_quarantined
 from app.modules.ai.api import confirm as confirm_module
 from app.modules.ai.models.operation_log import AiOperationLog
 from app.modules.ai.models.prepared_action import AiPreparedAction
 from app.modules.ai.schemas.confirm import ConfirmRequest
-from app.modules.auth.service import load_live_user_authority
+from tests.async_signals import wait_for_signal
+from tests.fixture_session import FixtureSessionLocal as AsyncSessionLocal
 from tests.modules.ai.pg_fault_proxy import CommitFault, PgFaultProxy
 from tests.modules.ai.test_atomic_prepared_completion import (
     assert_success,
@@ -34,6 +36,46 @@ from tests.modules.ai.test_atomic_prepared_completion import (
     completion_case as completion_case,
 )
 from tests.modules.ai.test_completion_recovery_transaction import running_claim
+from tests.modules.ai.test_preview_atomic_completion import authenticated_actor
+
+
+def observe_action_write(connection, _cursor, _sql, _parameters, context, _many):
+    statement = context.compiled.statement if context.compiled else None
+    table = getattr(getattr(statement, "table", None), "name", None)
+    if table not in {"ai_prepared_action", "ai_operation_log"}:
+        return
+    if not (
+        getattr(statement, "is_update", False) or getattr(statement, "is_insert", False)
+    ):
+        return
+    for parameters in context.compiled_parameters:
+        if "status" in parameters:
+            connection.info[
+                "test_action_commit_status"
+                if table == "ai_prepared_action"
+                else "test_log_commit_status"
+            ] = parameters["status"]
+        if table == "ai_prepared_action" and "execute_tool_name" in parameters:
+            connection.info["test_action_commit_tool"] = parameters["execute_tool_name"]
+
+
+def clear_action_write(connection):
+    connection.info.pop("test_action_commit_status", None)
+    connection.info.pop("test_log_commit_status", None)
+    connection.info.pop("test_action_commit_tool", None)
+
+
+def commit_status(session, action):
+    # Legacy claims flush at commit; fixed owners already issued typed DML.
+    # Observe successful wire statements without issuing SQL in a closed proof.
+    if action in session.dirty or action in session.new:
+        return action.status
+    key = (
+        "test_action_commit_status"
+        if isinstance(action, AiPreparedAction)
+        else "test_log_commit_status"
+    )
+    return session.connection().info.get(key, action.status)
 
 
 @asynccontextmanager
@@ -45,16 +87,26 @@ async def fault_sessions(case, monkeypatch, plan, *, match=None):
             connect_args={"ssl": False},
         )
         factory = async_sessionmaker(proxied, expire_on_commit=False, autoflush=False)
-        monkeypatch.setattr(atomic_execution, "AsyncSessionLocal", factory)
+        monkeypatch.setattr(authorization_http, "engine", proxied)
+        previous_quarantine = set(_QUARANTINED)
         faults = [CommitFault(stage, mode) for stage, mode in plan]
         remaining = list(faults)
+        drivers = set()
 
         def locate_commit(session):
             if session.bind is not proxied.sync_engine or not remaining:
                 return
+            drivers.add(session.connection().connection.driver_connection)
+            observed = session.connection().info.get("test_action_commit_status")
+            if observed == remaining[0].stage:
+                proxy.arm(
+                    session.connection().connection.driver_connection.get_server_pid(),
+                    remaining.pop(0),
+                )
+                return
             if match is not None:
                 if match(session):
-                    pid = session.scalar(select(func.pg_backend_pid()))
+                    pid = session.connection().connection.driver_connection.get_server_pid()
                     proxy.arm(pid, remaining.pop(0))
                 return
             action = next(
@@ -66,22 +118,65 @@ async def fault_sessions(case, monkeypatch, plan, *, match=None):
                 ),
                 None,
             )
-            if action is not None and action.status == remaining[0].stage:
-                pid = session.scalar(select(func.pg_backend_pid()))
+            if (
+                action is not None
+                and commit_status(session, action) == remaining[0].stage
+            ):
+                pid = session.connection().connection.driver_connection.get_server_pid()
                 proxy.arm(pid, remaining.pop(0))
 
+        event.listen(proxied.sync_engine, "begin", clear_action_write)
+        event.listen(proxied.sync_engine, "after_cursor_execute", observe_action_write)
         event.listen(Session, "before_commit", locate_commit)
         try:
             yield proxy, factory, faults
         finally:
+            for fault in faults:
+                fault.release.set()
+            await proxy.disconnect_all()
+            # Test teardown closes only this proxy's owned sockets. Production
+            # keeps cancellation-resistant sessions quarantined until idle;
+            # cleanup completion is not part of the response-time assertion.
+            for driver in drivers:
+                if not driver.is_closed():
+                    driver.terminate()
+            for key, entry in tuple(_QUARANTINED.items()):
+                if key not in previous_quarantine and not entry[1].done():
+                    # The owned sockets are now closed; release a driver waiting
+                    # for cancellation acknowledgement before ending this loop.
+                    entry[1].cancel()
+            cleanups = [
+                entry[2]
+                for key, entry in tuple(_QUARANTINED.items())
+                if key not in previous_quarantine
+            ]
+            if cleanups:
+                _, pending = await asyncio.wait(cleanups, timeout=5)
+                assert not pending, "Transport cleanup outlived released fault"
             event.remove(Session, "before_commit", locate_commit)
+            event.remove(proxied.sync_engine, "begin", clear_action_write)
+            event.remove(
+                proxied.sync_engine, "after_cursor_execute", observe_action_write
+            )
             await proxied.dispose()
+
+
+async def expire_claim(case):
+    async with AsyncSessionLocal() as db, db.begin():
+        await db.execute(
+            update(AiPreparedAction)
+            .where(
+                AiPreparedAction.action_id == case.action_id,
+                AiPreparedAction.status == "running",
+            )
+            .values(execution_lease_expires_at=func.now() - text("interval '1 second'"))
+        )
 
 
 async def approve_via(case, factory):
     db = factory()
     try:
-        actor = await load_live_user_authority(db, tenant=case.tenant)
+        actor = await authenticated_actor(db, tenant=case.tenant)
         return await confirm_module.confirm_tool(
             ConfirmRequest(confirmation_id=case.confirmation_id, action="approve"),
             db=db,
@@ -97,6 +192,11 @@ def source_fingerprint():
     root = Path(__file__).resolve().parents[3]
     paths = [
         "app/modules/ai/api/confirm.py",
+        "app/db/authorization_ai_owner.py",
+        "app/db/authorization_lifecycle_owner.py",
+        "app/modules/ai/agents/gateway/authorization_execution.py",
+        "app/modules/ai/service/authorization_execution_candidate.py",
+        "app/modules/system/service/authorization_ai_tool_adapter.py",
         "app/modules/ai/agents/gateway/atomic_execution.py",
         "app/modules/ai/agents/gateway/preview_execution.py",
         "app/modules/ai/agents/gateway/preview_handoff.py",
@@ -195,10 +295,10 @@ async def record(tmp_path, case, faults, state, calls, elapsed):
     ("plan", "reject_result", "expected", "calls"),
     [
         ([("running", "drop_before")], False, "pending_confirmation", 0),
-        ([("running", "drop_after")], False, "failed", 0),
-        ([("succeeded", "drop_before")], False, "failed", 1),
+        ([("running", "drop_after")], False, "running", 0),
+        ([("succeeded", "drop_before")], False, "running", 1),
         ([("succeeded", "drop_after")], False, "succeeded", 1),
-        ([("failed", "drop_before")], True, "failed", 1),
+        ([("failed", "drop_before")], True, "running", 1),
         ([("failed", "drop_after")], True, "failed", 1),
         (
             [("succeeded", "drop_before"), ("failed", "drop_after")],
@@ -223,6 +323,15 @@ async def test_real_commit_loss_branches(
         started = time.monotonic()
         response = await asyncio.wait_for(approve_via(case, factory), 24)
         elapsed = time.monotonic() - started
+        if len(plan) > 1:
+            assert response.data.status == "running"
+            assert not faults[1].reached.is_set()
+            # The first unknown ACK cannot authorize immediate fencing. After
+            # expiry, a separate fact-only transaction may attempt the fence.
+            await expire_claim(case)
+            await authorization_http.get_authorization_runtime().recovery.reconcile(
+                case.confirmation_id, tenant=case.tenant
+            )
         assert all(f.reached.is_set() for f in faults)
         state = await observe(case)
         await record(tmp_path, case, faults, state, case.calls, elapsed)
@@ -235,7 +344,9 @@ async def test_real_commit_loss_branches(
             assert state["role_ids"] == []
             assert state["department_rows"] == []
         if expected in {"succeeded", "failed"}:
-            assert response.data.status == expected
+            assert response.data.status == (
+                "running" if plan[0][0] in {"succeeded", "failed"} else expected
+            )
             assert (await approve_via(case, factory)).data.status == expected
             assert len(case.calls) == calls
         else:
@@ -256,7 +367,7 @@ async def test_silent_commit_ack_loss_has_bounded_response(
         started = time.monotonic()
         request = asyncio.create_task(approve_via(case, factory))
         try:
-            await asyncio.wait_for(faults[0].reached.wait(), 8)
+            await faults[0].wait_for_fault(request)
             # COMMIT succeeded on PostgreSQL. The application has received
             # neither CommandComplete nor EOF, so only its own budget can end it.
             state = await observe(case)
@@ -267,9 +378,8 @@ async def test_silent_commit_ack_loss_has_bounded_response(
                 assert state["user_ids"] == []
             done, _ = await asyncio.wait({request}, timeout=12)
             assert request in done, "COMMIT has no bounded response on silent ACK loss"
-            assert request.result().data.status == (
-                "succeeded" if stage == "succeeded" else "failed"
-            )
+            assert request.result().data.status == "running"
+            assert len(case.calls) == (0 if stage == "running" else 1)
             await record(
                 tmp_path,
                 case,
@@ -305,6 +415,9 @@ async def process_run(case, tmp_path, mode, *, proxy=None, fault=None, reject=Fa
             host="127.0.0.1", port=proxy.listen_port
         ).render_as_string(hide_password=False)
     events = []
+    ready = asyncio.Event()
+    result = asyncio.Event()
+    started = time.monotonic()
     with (tmp_path / f"{mode}-stderr.txt").open("wb") as errors:
         process = await asyncio.create_subprocess_exec(
             sys.executable,
@@ -322,8 +435,15 @@ async def process_run(case, tmp_path, mode, *, proxy=None, fault=None, reject=Fa
                 if not line.startswith(b"{"):
                     continue
                 value = json.loads(line)
+                value["elapsed"] = round(time.monotonic() - started, 3)
                 events.append(value)
-                if value["event"] == "arm":
+                if value["event"] == "ready":
+                    ready.set()
+                elif value["event"] == "result":
+                    assert ready.is_set(), "Worker returned a result before ready"
+                    result.set()
+                elif value["event"] == "arm":
+                    assert ready.is_set(), "Worker armed a fault before ready"
                     proxy.arm(value["pid"], fault)
                     process.stdin.write(b"armed\n")
                     await process.stdin.drain()
@@ -331,22 +451,14 @@ async def process_run(case, tmp_path, mode, *, proxy=None, fault=None, reject=Fa
         receiver = asyncio.create_task(receive())
         killed = False
         try:
+            # Cold imports, tool validation and authentication precede the
+            # recovery call. EOF or a failed receiver must end either wait.
+            await wait_for_signal(ready, receiver, f"{mode} worker ready", seconds=60)
             if fault:
-                reached = asyncio.create_task(fault.reached.wait())
-                exited = asyncio.create_task(process.wait())
-                try:
-                    await asyncio.wait(
-                        {reached, exited},
-                        timeout=30,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    assert reached.done(), (
-                        "Worker exited or timed out before COMMIT fault"
-                    )
-                finally:
-                    reached.cancel()
-                    exited.cancel()
-                    await asyncio.gather(reached, exited, return_exceptions=True)
+                await wait_for_signal(
+                    fault.reached, receiver, f"{fault.stage} COMMIT fault", seconds=30
+                )
+                assert not result.is_set(), "Worker returned before process termination"
                 worker_pid = next(e["pid"] for e in events if e["event"] == "started")
                 # Windows venv redirectors may have a different PID. Terminate
                 # only the PID reported over this child's private stdout pipe.
@@ -355,19 +467,24 @@ async def process_run(case, tmp_path, mode, *, proxy=None, fault=None, reject=Fa
                 await asyncio.wait_for(process.wait(), 10)
                 fault.release.set()
             else:
-                assert await asyncio.wait_for(process.wait(), 30) == 0
+                await wait_for_signal(result, receiver, "recovery result", seconds=30)
+                assert await asyncio.wait_for(process.wait(), 10) == 0
             await asyncio.wait_for(receiver, 5)
         finally:
             if fault:
                 fault.release.set()
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
-            receiver.cancel()
-            await asyncio.gather(receiver, return_exceptions=True)
-    (tmp_path / f"{mode}-events.json").write_text(
-        json.dumps({"killed": killed, "events": events}, indent=2), encoding="utf8"
-    )
+            try:
+                if process.returncode is None:
+                    process.stdin.close()
+                    process.kill()
+                    await asyncio.wait_for(process.wait(), 10)
+            finally:
+                receiver.cancel()
+                await asyncio.gather(receiver, return_exceptions=True)
+                (tmp_path / f"{mode}-events.json").write_text(
+                    json.dumps({"killed": killed, "events": events}, indent=2),
+                    encoding="utf8",
+                )
     return events
 
 
@@ -438,9 +555,9 @@ async def test_live_uncommitted_transaction_keeps_recovery_unknown(
     ):
         request = asyncio.create_task(approve_via(case, factory))
         try:
-            await asyncio.wait_for(faults[0].reached.wait(), 8)
+            await faults[0].wait_for_fault(request)
             started = time.monotonic()
-            outcome = await atomic_execution.reconcile_prepared_completion(
+            outcome = await confirm_module.reconcile_prepared_completion(
                 case.confirmation_id, tenant=case.tenant
             )
             assert outcome.disposition == "unknown"
@@ -454,7 +571,16 @@ async def test_live_uncommitted_transaction_keeps_recovery_unknown(
         finally:
             faults[0].release.set()
             await asyncio.wait_for(request, 12)
+        assert (await observe(case))["action_status"] == "running"
+        await expire_claim(case)
+        outcome = (
+            await authorization_http.get_authorization_runtime().recovery.reconcile(
+                case.confirmation_id, tenant=case.tenant
+            )
+        )
+        assert outcome.disposition == "failed"
         assert (await observe(case))["action_status"] == "failed"
+        assert len(case.calls) == 1
 
 
 async def test_server_processing_commit_keeps_recovery_unknown(
@@ -496,13 +622,18 @@ async def test_server_processing_commit_keeps_recovery_unknown(
             ) as (_, factory, faults):
                 request = asyncio.create_task(approve_via(case, factory))
                 try:
-                    await asyncio.wait_for(faults[0].sent.wait(), 5)
-                    pid = case.calls[0][0]
+                    await faults[0].wait_for_arm(request)
+                    await wait_for_signal(
+                        faults[0].sent, request, "COMMIT sent", seconds=5
+                    )
+                    pid = faults[0].backend_pid
                     async with asyncio.timeout(3):
                         while True:
                             waiting = await gate.scalar(
                                 text(
-                                    "SELECT wait_event FROM pg_stat_activity WHERE pid = :pid"
+                                    "SELECT wait_event FROM pg_stat_activity "
+                                    "WHERE pid = :pid AND pg_backend_pid() "
+                                    "= ANY(pg_blocking_pids(pid))"
                                 ),
                                 {"pid": pid},
                             )
@@ -515,7 +646,7 @@ async def test_server_processing_commit_keeps_recovery_unknown(
                     )
                     assert not faults[0].reached.is_set()
                     started = time.monotonic()
-                    outcome = await atomic_execution.reconcile_prepared_completion(
+                    outcome = await confirm_module.reconcile_prepared_completion(
                         case.confirmation_id, tenant=case.tenant
                     )
                     assert outcome.disposition == "unknown"
@@ -529,12 +660,13 @@ async def test_server_processing_commit_keeps_recovery_unknown(
                         text("SELECT pg_advisory_unlock(:key)"), {"key": case.action_id}
                     )
                     await gate.commit()
-                    await asyncio.wait_for(faults[0].reached.wait(), 3)
+                    await wait_for_signal(
+                        faults[0].reached, request, "COMMIT acknowledged", seconds=3
+                    )
                     faults[0].release.set()
-                    assert (
-                        await asyncio.wait_for(request, 8)
-                    ).data.status == "succeeded"
+                    assert (await asyncio.wait_for(request, 8)).data.status == "running"
                     state = await observe(case)
+                    assert (await approve_via(case, factory)).data.status == "succeeded"
                     assert_success(case, state)
                     assert len(case.calls) == 1
                     await record(
@@ -574,7 +706,7 @@ async def test_committed_result_stays_unknown_when_primary_unreachable(
         faults,
     ):
         request = asyncio.create_task(approve_via(case, factory))
-        await asyncio.wait_for(faults[0].reached.wait(), 8)
+        await faults[0].wait_for_fault(request)
         proxy.unavailable = True
         faults[0].release.set()
         response = await asyncio.wait_for(request, 12)
@@ -597,12 +729,12 @@ async def test_readonly_recovery_endpoint_cannot_prove_rollback(
         connect_args={"server_settings": {"default_transaction_read_only": "on"}},
     )
     monkeypatch.setattr(
-        atomic_execution,
-        "AsyncSessionLocal",
-        async_sessionmaker(readonly, expire_on_commit=False),
+        authorization_http,
+        "engine",
+        readonly,
     )
     try:
-        outcome = await atomic_execution.reconcile_prepared_completion(
+        outcome = await confirm_module.reconcile_prepared_completion(
             case.confirmation_id,
             tenant=case.tenant,
             expected_claim=claim,

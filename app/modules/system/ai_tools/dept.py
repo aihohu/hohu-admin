@@ -365,6 +365,26 @@ def _require_department_snapshot(ctx: AiToolContext) -> dict[str, Any]:
     return ctx.approved_business_snapshot
 
 
+def _dept_create_input(parent_id, dept_name, order_num, leader, phone, email, status):
+    values = {
+        "parent_id": parent_id,
+        "dept_name": dept_name,
+        "order_num": order_num,
+        "leader": leader,
+        "status": _validate_enable_status(status),
+    }
+    if phone is not MISSING:
+        values["phone"] = phone
+    if email is not MISSING:
+        values["email"] = email
+    return _model_validate_for_ai(
+        DeptCreate,
+        values,
+        message="部门参数格式不合法",
+        error_code="AI_DEPT_INPUT_INVALID",
+    )
+
+
 @ai_tool(
     AiToolMeta(
         name="dept.create",
@@ -387,26 +407,14 @@ async def dept_create(
     dept_name: str,
     order_num: int = 0,
     leader: str | None = None,
-    phone: str | None = None,
-    email: str | None = None,
+    phone: str | None | MISSING = MISSING,
+    email: str | None | MISSING = MISSING,
     status: EnableStatus = EnableStatus.ENABLED,
 ) -> ToolResult:
     """Execute an approved department create through the shared service."""
     snapshot = _require_department_snapshot(ctx)
-    canonical_status = _validate_enable_status(status)
-    payload = _model_validate_for_ai(
-        DeptCreate,
-        {
-            "parent_id": parent_id,
-            "dept_name": dept_name,
-            "order_num": order_num,
-            "leader": leader,
-            "phone": phone,
-            "email": email,
-            "status": canonical_status,
-        },
-        message="部门参数格式不合法",
-        error_code="AI_DEPT_INPUT_INVALID",
+    payload = _dept_create_input(
+        parent_id, dept_name, order_num, leader, phone, email, status
     )
     try:
         await ensure_targets_in_scope(
@@ -435,27 +443,15 @@ async def _dry_run_dept_create(
     dept_name: str,
     order_num: int = 0,
     leader: str | None = None,
-    phone: str | None = None,
-    email: str | None = None,
+    phone: str | None | MISSING = MISSING,
+    email: str | None | MISSING = MISSING,
     status: EnableStatus = EnableStatus.ENABLED,
 ) -> Any:
     """Freeze a normalized department create and its authorization facts."""
     from app.modules.ai.agents.hitl.constants import DryRunResult  # noqa: PLC0415
 
-    canonical_status = _validate_enable_status(status)
-    payload = _model_validate_for_ai(
-        DeptCreate,
-        {
-            "parent_id": parent_id,
-            "dept_name": dept_name,
-            "order_num": order_num,
-            "leader": leader,
-            "phone": phone,
-            "email": email,
-            "status": canonical_status,
-        },
-        message="部门参数格式不合法",
-        error_code="AI_DEPT_INPUT_INVALID",
+    payload = _dept_create_input(
+        parent_id, dept_name, order_num, leader, phone, email, status
     )
     preview = await dept_service.preview_create(
         ctx.db,
@@ -463,15 +459,7 @@ async def _dry_run_dept_create(
         actor_user_id=ctx.user.user_id,
         tenant=ctx.tenant,
     )
-    execution_args = {
-        "parent_id": parent_id,
-        "dept_name": dept_name,
-        "order_num": order_num,
-        "leader": leader,
-        "phone": phone,
-        "email": email,
-        "status": canonical_status,
-    }
+    execution_args = payload.model_dump(exclude_unset=True)
     confirmation_fields = _bound_confirmation_fields(
         execution_args,
         dept_create.__ai_tool_meta__.args_summary_fields,

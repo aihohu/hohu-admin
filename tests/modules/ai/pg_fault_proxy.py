@@ -9,6 +9,8 @@ import struct
 from contextlib import suppress
 from dataclasses import dataclass, field
 
+from tests.async_signals import wait_for_signal
+
 
 @dataclass
 class CommitFault:
@@ -18,6 +20,20 @@ class CommitFault:
     sent: asyncio.Event = field(default_factory=asyncio.Event)
     release: asyncio.Event = field(default_factory=asyncio.Event)
     events: list[str] = field(default_factory=list)
+    backend_pid: int | None = None
+    armed: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def wait_for_arm(self, request):
+        # Before this stage the request is still preparing the transaction.
+        await wait_for_signal(
+            self.armed, request, f"arm {self.stage} COMMIT", seconds=30
+        )
+
+    async def wait_for_fault(self, request):
+        await self.wait_for_arm(request)
+        await wait_for_signal(
+            self.reached, request, f"{self.stage} COMMIT fault", seconds=8
+        )
 
 
 class PgFaultProxy:
@@ -39,15 +55,21 @@ class PgFaultProxy:
         await self.server.wait_closed()
         for fault in self.faults:
             fault.release.set()
-        for task in tuple(self.tasks):
+        await self.disconnect_all()
+
+    async def disconnect_all(self):
+        tasks = tuple(self.tasks)
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(*self.tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def arm(self, pid, fault):
+        fault.backend_pid = pid
         connection = self.connections[pid]
         assert connection["fault"] is None
         connection["fault"] = fault
         self.faults.append(fault)
+        fault.armed.set()
 
     async def _accept(self, reader, writer):
         task = asyncio.current_task()
@@ -121,8 +143,6 @@ class PgFaultProxy:
                     if fault.mode == "hold_before":
                         await fault.release.wait()
                     return
-                fault.events.append("commit_forwarded")
-                fault.sent.set()
             if from_server and state["committing"] and fault is not None:
                 if kind == b"C" and payload == b"COMMIT\x00":
                     fault.events.append("server_command_complete_commit")
@@ -132,4 +152,7 @@ class PgFaultProxy:
                         await fault.release.wait()
                     return
             writer.write(kind + header + payload)
+            if not from_server and state["committing"] and not fault.sent.is_set():
+                fault.events.append("commit_forwarded")
+                fault.sent.set()
             await writer.drain()

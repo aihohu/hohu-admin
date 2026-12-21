@@ -40,14 +40,9 @@
 
 ## 快速开始
 
-以下流程在本机创建并运行 Backend 与 Web。先准备 Git、Python 3.12+、uv、Node.js、pnpm，以及可连接的独立开发数据库 PostgreSQL 和 Redis；具体版本与连接配置见[开发环境指南](https://hohu.org/zh/guide/quick-start.html)。
+HoHu 0.2.0 可直接使用空数据库安装。请先阅读 [0.2 受控安装指南](docs/CONTROLLED-INSTALL.md)，准备配套的 Backend、Web、PostgreSQL 和 Redis。首次安装由宿主控制器迁移和初始化，随后在原后台地址完成租户权限配置。无需安装旧版。
 
-安装 HoHu CLI：
-
-```bash
-uv tool install hohu
-hohu --version
-```
+开发环境需要 Git、Python 3.12+、uv、Node.js 和 pnpm。单独开发 Web 时可连接已准备好的后端。
 
 ### 通过 AI 创建与开发
 
@@ -59,7 +54,7 @@ npx skills@latest add aihohu/hohu-skills
 
 选择 `hohu-project`、`hohu-business-module`，以及你使用的编程助手，例如 Claude Code、Cursor 或 Codex。在该工作区重新打开助手，确认它能识别 Skills，再提出：
 
-> 使用 hohu-project 创建 my-project，只需要 Backend 和 Web。检查开发环境和数据库配置，初始化并启动项目，完成后给出访问地址与验证结果。
+> 使用 hohu-project 创建只含 Backend 和 Web 的项目，检查版本与开发环境。按 0.2 受控安装指南列出准备工作，保留已有数据库和凭据。
 
 已有项目时，在 Backend/Web 的共同项目根目录安装并使用 Skills。项目运行后，可以继续描述业务需求，例如：
 
@@ -67,48 +62,15 @@ npx skills@latest add aihohu/hohu-skills
 
 设备借用是开发示例，需要在项目中实现。Skills 提供开发工作流，不代替 CLI、数据库和开发环境安装；应用内 AI 的模型配置也独立于编程助手。详细步骤见[安装 Skills](https://hohu.org/zh/guide/cli/skills.html)和 [AI 辅助开发](https://hohu.org/zh/guide/ai-coding.html)。
 
-### 通过 CLI 创建项目
+### 登录与验证
 
-也可以直接运行命令，按创建向导选择 **Backend** 和 **Frontend**：
+首次使用 `admin` 和宿主准备时设置的初始密码登录。维护期间从「角色管理 → 权限配置」完成首次激活，返回角色列表并结束准备会话。恢复数据库准入并启动服务后，在同一地址验证登录、受保护的用户列表和新增用户。登录后更换初始密码。
 
-```bash
-hohu create my-project
-cd my-project
-hohu init
-hohu dev
-```
-
-`hohu init` 安装依赖、准备后端 `.env`，执行迁移和基础数据同步。首次运行若数据库连接失败，修改 `hohu-admin/.env` 中的 PostgreSQL、Redis 连接后重新运行 `hohu init`。保留生成的 `SECRET_KEY` 和 `HOHU_ADMIN_PASSWORD`；已有配置与用户密码不会因再次初始化而重置。
-
-### 运行后访问
-
-| 入口 | 默认地址 |
-| --- | --- |
-| Web 应用 | <http://localhost:9527> |
-| 后端 API | <http://127.0.0.1:8000> |
-| 开发环境 OpenAPI | <http://127.0.0.1:8000/docs> |
-
-端口变化时以终端输出为准。首次登录使用用户名 `admin`，密码为后端 `.env` 中的 `HOHU_ADMIN_PASSWORD`；如果已经修改，使用修改后的密码。登录后更换初始密码。
-
-应用内 AI 还需配置模型提供商、模型及相应授权，见 [AI 配置与运维](https://hohu.org/zh/guide/operations/ai.html)。
+本地开发默认 Web 为 <http://127.0.0.1:9527>，API 为 <http://127.0.0.1:8000>，开发环境 OpenAPI 为 <http://127.0.0.1:8000/docs>。以实际配置为准。AI 模型需另行配置，见 [AI 配置与运维](https://hohu.org/zh/guide/operations/ai.html)。
 
 ## 部署
 
-服务器部署使用 HoHu CLI 与 Docker Compose。准备 Docker 和 Compose 后，可在专用空目录初始化镜像部署，无需先创建源码项目：
-
-```bash
-mkdir my-hohu-deploy
-cd my-hohu-deploy
-hohu deploy init
-```
-
-编辑 `.hohu/deploy/.env`，确认配套镜像版本、数据库、Redis、访问端口和持久存储；默认不发布 Web/API 端口。保留生成的密钥及首次管理员密码，配置访问方式后执行：
-
-```bash
-hohu deploy
-```
-
-部署会执行迁移和基础数据同步。正式上线还需配置域名与 HTTPS，并验证应用功能。首次安装见[部署指南](https://hohu.org/zh/guide/deploy.html)，已有实例先看[升级、备份与恢复](https://hohu.org/zh/guide/operations/upgrade.html)。
+直接启动与 Docker Compose 均须先执行[受控安装](docs/CONTROLLED-INSTALL.md)。使用 Compose 时，在独立目录运行 `hohu deploy init`，复制[配套覆盖文件](deploy/controlled/docker-compose.override.yml)并配置固定镜像及存储。使用 HoHu CLI 0.1.16 时，只有宿主 `prepare` 和 `resume` 均成功后，才可执行 `hohu deploy --no-migrate`。默认初始化流程不适用于 0.2.0。
 
 ## 技术栈与相关项目
 

@@ -1,5 +1,6 @@
 import re
 from datetime import datetime
+from typing import Literal
 
 from pydantic import (
     BaseModel,
@@ -9,10 +10,12 @@ from pydantic import (
     StrictBool,
     field_serializer,
     field_validator,
+    model_validator,
 )
 from pydantic.alias_generators import to_camel
 
 from app.core.config import settings
+from app.core.exceptions import InvalidParameterException
 from app.utils.mask_util import MaskUtil
 from app.utils.validators import (
     empty_to_none,
@@ -44,7 +47,56 @@ class UserDeptItem(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
 
-class UserBase(BaseModel):
+class UserInput(BaseModel):
+    """Closed, canonical input keys shared by management and own-account forms."""
+
+    model_config = ConfigDict(
+        alias_generator=to_camel, populate_by_name=True, extra="forbid"
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_input_keys(cls, value):
+        if isinstance(value, dict):
+            for name, field in cls.model_fields.items():
+                alias = field.alias
+                if alias and alias != name and name in value and alias in value:
+                    raise ValueError("Duplicate field aliases are not accepted")
+            for name in ("user_phone", "user_email"):
+                supplied = value.get(name, value.get(to_camel(name)))
+                if isinstance(supplied, str) and "*" in supplied:
+                    raise InvalidParameterException(
+                        "请填写新的字段值，不能提交掩码占位符",
+                        error_code="FIELD_MASKED_INPUT_INVALID",
+                    )
+        return value
+
+
+class UserWriteForm(UserInput):
+    user_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,18}$")
+    dept_ids: list[str] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def targets(self):
+        ids = _validate_snowflake_id_list(self.dept_ids)
+        if self.user_id is not None and ids:
+            raise ValueError("Department proposals are only accepted for creation")
+        if len(set(ids)) != len(ids) or any(
+            len(value) > 19 or int(value) >= 2**63
+            for value in [*ids, *([self.user_id] if self.user_id else [])]
+        ):
+            raise ValueError("Invalid target identity")
+        return self
+
+
+class UserWriteFormOut(UserInput):
+    fields: list[str]
+    can_submit: bool
+    assign_roles: bool | None = None
+    assign_departments: bool | None = None
+
+
+class UserBase(UserInput):
     """用户基础字段"""
 
     user_name: str = Field(..., min_length=2, max_length=16, description="账号")
@@ -111,6 +163,33 @@ class UserCreate(UserBase):
 
 class UserUpdate(UserBase):
     """用户更新请求"""
+
+
+class UserPatch(UserBase):
+    """Partial profile update: absence retains, explicit nullable null clears."""
+
+    user_name: str | None = Field(None, min_length=2, max_length=16)
+    status: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_patch_presence(cls, value):
+        if isinstance(value, dict):
+            if not value:
+                raise ValueError("PATCH must contain at least one field")
+            if any(
+                key in value and value[key] is None
+                for key in ("user_name", "userName", "status")
+            ):
+                raise ValueError("Identity and status cannot be null")
+        return value
+
+
+class UserToolUpdate(UserUpdate):
+    """Internal planned AI PATCH; the fixed adapter excludes user_name."""
+
+    user_name: str | None = None
+    status: str | None = None
 
 
 class UserRoleUpdate(BaseModel):
@@ -230,7 +309,7 @@ class ChangePassword(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
 
-class UpdateProfile(BaseModel):
+class UpdateProfile(UserInput):
     """用户更新个人信息"""
 
     nickname: str | None = Field(None, min_length=2, max_length=16, description="昵称")
@@ -301,8 +380,13 @@ class UserQuery(BaseModel):
     user_gender: str | None = Field(None, description="用户性别")
     status: str | None = Field(None, description="状态")
     role_code: str | None = Field(None, description="角色编码")
+    dept_id: int | None = Field(None, gt=0, le=2**63 - 1)
+    sort_by: Literal["userPhone"] | None = None
+    sort_order: Literal["asc", "desc"] | None = None
 
-    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+    model_config = ConfigDict(
+        extra="forbid", alias_generator=to_camel, populate_by_name=True
+    )
 
 
 class UserOut(BaseModel):

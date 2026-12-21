@@ -9,6 +9,8 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from alembic.script import ScriptDirectory
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateSchema
@@ -22,13 +24,22 @@ def release_chain():
     assert [item.revision for item in revisions] == [
         "bf244f9a8b76",
         "d01010100101",
+        "e0204a000001",
+        "e020f1200001",
+        "e020f2a00001",
+        "e020f2b00001",
+        "e020f2c00001",
+        "e020f3a00001",
+        "e020f3b00001",
+        "e020ac100003",
+        "e020ac100006",
     ]
     return [item.module for item in revisions]
 
 
 def release_steps():
-    """Expose internal boundaries for data fixtures without adding revisions."""
-    baseline, consolidated = release_chain()
+    """Expose only the six historical boundaries inside the original two revisions."""
+    baseline, consolidated = release_chain()[:2]
     return [baseline] + [
         SimpleNamespace(
             upgrade=getattr(consolidated, f"_upgrade_{step}"),
@@ -67,9 +78,110 @@ def apply_steps(connection, modules, direction):
             getattr(module, direction)()
 
 
+@pytest.mark.parametrize("object_id", ["example.item", "system.data_scope_demo"])
+async def test_module_shape_migration_preserves_legacy_rows_and_guards_rollback(
+    migration_connection,
+    object_id,
+):
+    db = migration_connection
+    scripts = ScriptDirectory.from_config(Config("alembic.ini"))
+    module = scripts.get_revision("e020ac100006").module
+    table = sa.Table(
+        "sys_field_policy_revision",
+        sa.MetaData(),
+        sa.Column("object_id", sa.Text, nullable=False),
+        sa.Column("rules", JSONB, nullable=False),
+        sa.CheckConstraint(module.OLD, name="ck_gfp_revision_budget"),
+    )
+    await db.run_sync(table.create)
+    for name in ("sys_tenant", "sys_role", "sys_user", "sys_field_policy_head"):
+        await db.run_sync(
+            sa.Table(name, sa.MetaData(), sa.Column("tenant_id", sa.BigInteger)).create
+        )
+    for name in ("sys_tenant", "sys_role"):
+        await db.execute(
+            sa.table(name, sa.column("tenant_id")).insert().values(tenant_id=0)
+        )
+    requests = sa.Table(
+        "sys_field_policy_request",
+        sa.MetaData(),
+        sa.Column("revision_id", sa.BigInteger),
+        sa.Column("manifest_id", sa.BigInteger),
+        sa.Column("manifest_digest", sa.Text),
+        sa.Column("receipt", JSONB),
+    )
+    await db.run_sync(requests.create)
+    write_rules = table.insert().values(object_id=object_id)
+    await db.execute(write_rules.values(rules=[]))
+    selection = {"list_policy": {"mode": "allow_selected"}, "rules": []}
+    with pytest.raises(IntegrityError):
+        async with db.begin_nested():
+            await db.execute(write_rules.values(rules=selection))
+
+    await db.run_sync(apply_steps, [module], "upgrade")
+    flag = sa.text("SELECT role_field_save_enabled FROM sys_tenant WHERE tenant_id=0")
+    assert await db.scalar(flag) is False
+    for revision_id, extra in (
+        (1, {"revisionId": "1"}),
+        (
+            None,
+            {
+                "permissionsDigest": "request-digest",
+                "revisions": [
+                    {"objectId": "system.user", "revisionId": "1"},
+                    {"objectId": "system.dept", "revisionId": "2"},
+                ],
+            },
+        ),
+    ):
+        async with db.begin_nested() as savepoint:
+            await db.execute(
+                requests.insert().values(
+                    revision_id=revision_id,
+                    manifest_id=2,
+                    manifest_digest="digest",
+                    receipt={
+                        "activeManifestDigest": "digest",
+                        "candidateManifestDigest": None,
+                        **extra,
+                    },
+                )
+            )
+            with pytest.raises(RuntimeError, match="Restore the backup"):
+                await db.run_sync(apply_steps, [module], "downgrade")
+            assert await db.scalar(flag) is False
+            await savepoint.rollback()
+    await db.run_sync(apply_steps, [module], "downgrade")
+    await db.run_sync(apply_steps, [module], "upgrade")
+    for invalid in (selection | {"extra": True}, selection | {"list_policy": None}):
+        with pytest.raises(IntegrityError):
+            async with db.begin_nested():
+                await db.execute(write_rules.values(rules=invalid))
+    await db.execute(write_rules.values(rules=selection))
+    with pytest.raises(RuntimeError, match="Restore the backup"):
+        await db.run_sync(apply_steps, [module], "downgrade")
+    assert await db.scalar(flag) is False
+    persisted = (await db.scalars(sa.select(table.c.rules))).all()
+    assert len(persisted) == 2 and [] in persisted and selection in persisted
+
+
 async def test_fresh_install_preserves_security_triggers(migration_connection):
     connection = migration_connection
     await connection.run_sync(apply_steps, release_chain(), "upgrade")
+    assert (
+        await connection.scalar(
+            sa.text("SELECT role_field_save_enabled FROM sys_tenant WHERE tenant_id=0")
+        )
+        is True
+    )
+    assert (
+        await connection.scalar(
+            sa.text(
+                "SELECT function_field_defaults FROM sys_tenant WHERE tenant_id = 0"
+            )
+        )
+        is True
+    )
     triggers = set(
         await connection.scalars(
             sa.text(
@@ -85,6 +197,12 @@ async def test_fresh_install_preserves_security_triggers(migration_connection):
         "trg_platform_principal_security_version",
         "trg_sys_tenant_security_version",
         "trg_user_email_trust",
+        "trg_ufp_revision_immutable",
+        "trg_ufp_audit_immutable",
+        "trg_ufp_guard_protection",
+        "trg_ufp_state_protection",
+        "trg_ufp_binding_protection",
+        "trg_ufp_initialize_tenant",
     } <= triggers
     await connection.execute(
         sa.text(
@@ -106,11 +224,128 @@ async def test_fresh_install_preserves_security_triggers(migration_connection):
     )
 
 
-async def test_empty_release_upgrade_downgrade_roundtrip(migration_connection):
+async def test_chat_defaults_preserve_preexisting_tenant(migration_connection):
     connection = migration_connection
     chain = release_chain()
+    boundary = next(
+        i for i, step in enumerate(chain) if step.revision == "e020ac100003"
+    )
+    await connection.run_sync(apply_steps, chain[:boundary], "upgrade")
+    await connection.execute(
+        sa.text(
+            "INSERT INTO sys_role (role_id, tenant_id, role_name, role_code, status) VALUES (9001, 0, 'Existing role', 'R_EXISTING', '1')"
+        )
+    )
+    await connection.run_sync(apply_steps, chain[boundary:], "upgrade")
+    assert (
+        await connection.scalar(
+            sa.text(
+                "SELECT function_field_defaults FROM sys_tenant WHERE tenant_id = 0"
+            )
+        )
+        is False
+    )
+
+
+async def test_existing_chat_tenant_keeps_department_permissions_on_upgrade(
+    migration_connection,
+):
+    connection = migration_connection
+    chain = release_chain()
+    boundary = next(
+        i for i, step in enumerate(chain) if step.revision == "e020ac100003"
+    )
+    await connection.run_sync(apply_steps, chain[:boundary], "upgrade")
+    defaults = chain[boundary]
+    await connection.run_sync(
+        apply_steps, [SimpleNamespace(upgrade=defaults._upgrade_chat)], "upgrade"
+    )
+    await connection.execute(
+        sa.text(
+            "INSERT INTO sys_role (role_id,tenant_id,role_name,role_code,status) VALUES (9001,0,'Contact reader','R_CONTACT','1')"
+        )
+    )
+    await connection.run_sync(
+        apply_steps,
+        [
+            SimpleNamespace(upgrade=defaults._upgrade_departments),
+            *chain[boundary + 1 :],
+        ],
+        "upgrade",
+    )
+    flags = (
+        await connection.execute(
+            sa.text(
+                "SELECT function_field_defaults, department_contact_defaults, role_field_save_enabled FROM sys_tenant WHERE tenant_id=0"
+            )
+        )
+    ).one()
+    assert tuple(flags) == (True, False, False)
+
+
+async def test_control_upgrade_preserves_old_public_bytes_as_unknown(
+    migration_connection,
+):
+    connection = migration_connection
+    chain = release_chain()
+    boundary = next(
+        i for i, step in enumerate(chain) if step.revision == "e020f2c00001"
+    )
+    chain = chain[: boundary + 1]
+    await connection.run_sync(apply_steps, chain[:-1], "upgrade")
+    await connection.execute(
+        sa.text(
+            "INSERT INTO sys_config (config_id,tenant_id,config_name,config_key,config_value,config_type,config_group,status,is_public) VALUES (99001,0,'Historical','business.historical','keep-private-bytes','text','business','1',true)"
+        )
+    )
+    await connection.run_sync(apply_steps, chain[-1:], "upgrade")
+    assert (
+        await connection.execute(
+            sa.text(
+                "SELECT config_value,is_public,value_sensitivity FROM sys_config WHERE config_id=99001"
+            )
+        )
+    ).one() == ("keep-private-bytes", True, "unknown")
+    assert (
+        await connection.scalar(sa.text("SELECT count(*) FROM sys_config_publication"))
+        == 0
+    )
+    with pytest.raises(RuntimeError, match="FIELD_POLICY_DOWNGRADE_BLOCKED"):
+        await connection.run_sync(apply_steps, chain[-1:], "downgrade")
+    assert (
+        await connection.execute(
+            sa.text(
+                "SELECT config_value,is_public,value_sensitivity FROM sys_config WHERE config_id=99001"
+            )
+        )
+    ).one() == ("keep-private-bytes", True, "unknown")
+
+
+async def test_historical_empty_release_upgrade_downgrade_roundtrip(
+    migration_connection,
+):
+    connection = migration_connection
+    chain = release_chain()
+    boundary = next(
+        i for i, step in enumerate(chain) if step.revision == "e020f2c00001"
+    )
+    chain = chain[:boundary]  # The fixed privacy/nonce boundary cannot downgrade.
     await connection.run_sync(apply_steps, chain, "upgrade")
+    initial_policy = sa.text(
+        "SELECT g.guard_id, g.epoch, s.tenant_id, s.mode, s.ever_enforced, s.epoch, "
+        "s.candidate_manifest_digest, s.active_manifest_digest "
+        "FROM sys_user_field_policy_global_guard g "
+        "CROSS JOIN sys_user_field_policy_state s"
+    )
+    expected_policy = [(1, 1, 0, "legacy", False, 1, None, None)]
+    assert (await connection.execute(initial_policy)).all() == expected_policy
     await connection.run_sync(apply_steps, list(reversed(chain[1:])), "downgrade")
+    assert (
+        await connection.scalar(
+            sa.text("SELECT to_regclass('sys_user_field_policy_state')")
+        )
+        is None
+    )
     await connection.run_sync(apply_steps, chain[1:], "upgrade")
     assert (
         await connection.scalar(
@@ -118,6 +353,16 @@ async def test_empty_release_upgrade_downgrade_roundtrip(migration_connection):
         )
         == "default"
     )
+    assert (await connection.execute(initial_policy)).all() == expected_policy
+    assert (
+        await connection.execute(
+            sa.text(
+                "SELECT (SELECT count(*) FROM sys_user_field_policy_revision), "
+                "(SELECT count(*) FROM sys_user_field_policy_binding), "
+                "(SELECT count(*) FROM sys_user_field_policy_audit)"
+            )
+        )
+    ).one() == (0, 0, 0)
 
 
 async def test_setting_split_preserves_tenant_values_and_custom_parameters(

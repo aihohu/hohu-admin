@@ -1,0 +1,1 @@
+"""Data scope demonstration module."""

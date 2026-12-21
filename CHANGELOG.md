@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.2.0]
+
+### Permissions and recovery
+
+- Combine menu, button and field changes in one role save. On an active tenant with role saving enabled, the changes take effect immediately. Each role's record scope stays tied to its allowed actions. Protected reads, writes, filters, imports, exports and downloads use current permissions.
+- New administrators can create users without granting password read access. Hosted tenant activation checks the tenant's own roles and policy state. After revocation the next request uses current access, including when downloading an earlier export.
+- Recover a missing conversation card for a committed AI action without repeating the action. Recheck access before showing business results and withhold content with unknown field sources.
+
+### Independent installation
+
+- Start 0.2.0 with an empty database and matching Backend and Web builds. No earlier release is required. The Alembic target is `e020ac100006`. Only upgrade sources explicitly listed in the product `release.json` are supported.
+- Follow `docs/CONTROLLED-INSTALL.md`. Use the host controller to prepare the database, activate the tenant policies in Roles at the usual console address, finish the maintenance session and resume database admission. Keep application traffic closed until startup checks pass.
+- For HoHu CLI 0.1.16, copy `deploy/controlled/docker-compose.override.yml` into the initialized deployment directory and pin the verified image digests. Run `hohu deploy --no-migrate` only after controlled installation succeeds. The override blocks the default migrator before it can change the database.
+- Keep matching backups of the database, files, keys and authorization state. Verify writer shutdown, outstanding transactions and revocations before recovery. Never force the migration revision or reopen an older backend against an activated database.
+- See the product `release.json` for published image digests, supported platforms and the verified CLI procedure. App and Desktop are outside this release.
+
 ## [v0.1.6]
 
 ### Compatibility and Security Fixes
