@@ -19,9 +19,13 @@ def raw(value):
 
 
 class World(sources.Sources):
-    def __init__(self):
+    def __init__(self, doc=None):
         super().__init__()
-        self.doc = json.loads(FIXTURE.read_bytes())
+        self.doc = (
+            copy.deepcopy(doc) if doc is not None else json.loads(FIXTURE.read_bytes())
+        )
+        version = self.doc["product_version"]
+        revision = self.doc["upgrade"]["database_revision"]
         self.responses = {}
         self.files = {}
         self.assets_data = {}
@@ -64,7 +68,7 @@ class World(sources.Sources):
                 }
             )
             image["index_digest"] = registry.digest(index)
-            for ref in ("@" + image["index_digest"], ":0.1.6"):
+            for ref in ("@" + image["index_digest"], ":" + version):
                 self.manifests[image["repository"] + ref] = index
             expected = build.identity(repo, sha, tag, run_id, None)
             record = {
@@ -137,13 +141,15 @@ class World(sources.Sources):
             self.responses[
                 repo, f"actions/runs/{run_id}/attempts/1/jobs?per_page=100"
             ] = {"total_count": len(jobs), "jobs": jobs}
-            self.files[repo, sha, "CHANGELOG.md"] = b"## [v0.1.6]\n\nFix release.\n"
+            self.files[repo, sha, "CHANGELOG.md"] = (
+                f"## [{tag}]\n\nFix release.\n".encode()
+            )
             if key == "backend":
                 self.files[repo, sha, "pyproject.toml"] = (
-                    b'[project]\nname="hohu-admin"\nversion="0.1.6"\n'
+                    f'[project]\nname="hohu-admin"\nversion="{version}"\n'.encode()
                 )
                 self.files[repo, sha, "uv.lock"] = (
-                    b'[[package]]\nname="hohu-admin"\nversion="0.1.6"\n[package.source]\neditable="."\n'
+                    f'[[package]]\nname="hohu-admin"\nversion="{version}"\n[package.source]\neditable="."\n'.encode()
                 )
                 self.responses[repo, f"git/trees/{sha}?recursive=1"] = {
                     "truncated": False,
@@ -156,10 +162,10 @@ class World(sources.Sources):
                     b'revision = "rev1"\ndown_revision = None\n'
                 )
                 self.files[repo, sha, "alembic/versions/two.py"] = (
-                    b'revision: str = "rev2"\ndown_revision = "rev1"\n'
+                    f'revision: str = "{revision}"\ndown_revision = "rev1"\n'.encode()
                 )
             else:
-                self.files[repo, sha, "package.json"] = b'{"version":"0.1.6"}'
+                self.files[repo, sha, "package.json"] = raw({"version": version})
                 self.files[repo, sha, "pnpm-lock.yaml"] = (
                     b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies: {}\n"
                 )
@@ -175,6 +181,8 @@ class World(sources.Sources):
                     "commands": ["not executed"],
                     "observation": "fixture only",
                     "scope": e["kind"],
+                    "platform": e["platform"],
+                    "from_version": e.get("from_version"),
                 }
             )
             e["sha256"] = registry.digest(body)

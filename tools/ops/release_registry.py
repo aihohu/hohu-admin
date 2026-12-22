@@ -97,7 +97,7 @@ class Registry:
             self.base + path, {"Accept": ACCEPT, "Authorization": self.authorization}
         )
 
-    def authenticate(self):
+    def authenticate(self, *, pull_only=False):
         path = f"/v2/{self.repository}/tags/list?n=1"
         status, headers, _ = self.get(self.base + "/v2/", {"Accept": ACCEPT})
         if status != 401:
@@ -124,8 +124,9 @@ class Registry:
                 or not re.fullmatch(r"[A-Za-z0-9.:-]+", service)
             ):
                 raise RegistryError("Untrusted registry token challenge")
+            actions = "pull" if pull_only else "pull,push"
             query = urlencode(
-                {"service": service, "scope": f"repository:{self.repository}:pull,push"}
+                {"service": service, "scope": f"repository:{self.repository}:{actions}"}
             )
             code, _, token_raw = self.get(
                 realm.geturl() + "?" + query,
