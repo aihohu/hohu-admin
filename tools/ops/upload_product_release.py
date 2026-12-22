@@ -26,7 +26,7 @@ def upload_manifest(path, sources, work_dir):
         path.name == "release.json", "Only the final release.json may be uploaded"
     )
     raw = path.read_bytes()
-    doc = check.validate(raw)
+    doc = check.validate_for_delivery(raw)
     sources.verify(doc, work_dir)
     check.require(path.read_bytes() == raw, "Manifest changed during verification")
     repo = check.REPOS["backend"]
@@ -63,6 +63,7 @@ def upload_manifest(path, sources, work_dir):
         "Existing manifest differs; replacement and deletion are forbidden",
     )
     return {
+        "schema_version": doc["schema_version"],
         "offline": "passed",
         "online": "passed",
         "upload": "confirmed",

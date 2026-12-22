@@ -1,20 +1,34 @@
 # 配套发布清单
 
-`release.json` v1 描述一组同号 Backend/Web 的源码、镜像、支持平台、升级路径和验收证据。组件 Release 成功不等于产品组合已通过验收；只有最终产物、安装、升级、恢复及 AI 写一致性证据齐备，才发布产品清单。
+`release.json` 描述一组同号 Backend/Web 的源码、镜像、支持平台、安装方式和验收证据。最终产物通过安装、恢复、AI 写一致性及所声明的升级路径验收后，才能发布产品清单。
 
-字段定义以 [JSON Schema](../tools/ops/schemas/product-release-v1.schema.json) 为准。[校验器](../tools/ops/check_product_release.py) 补充跨字段规则，[来源核验器](../tools/ops/product_release_sources.py) 读取官方来源。Web 使用 Backend Release 上的同一文件，不维护第二份契约。
+字段定义见 [v1 Schema](../tools/ops/schemas/product-release-v1.schema.json) 和 [v2 Schema](../tools/ops/schemas/product-release-v2.schema.json)。[校验器](../tools/ops/check_product_release.py) 补充跨字段规则，[来源核验器](../tools/ops/product_release_sources.py) 读取官方来源。Web 使用 Backend Release 上的同一文件。
 
 ## 文件与支持范围
 
-- 最终清单使用 UTF-8，无 BOM；`schema_version` 为整数 `1`，`status` 为 `released`。重复键、未知字段、空白占位、非有限数字、类型转换均拒绝。文件最多 1 MiB。
+- 最终清单使用 UTF-8，无 BOM。`schema_version` 必须为整数 `1` 或 `2`，`status` 为 `released`。拒绝重复键、未知字段、空白占位、非有限数字和类型转换。文件最多 1 MiB。
 - 尚未完成的资料保存为 `release.draft.json`；它不因改名而取得发布资格。最终 `published_at` 是产品完成时间（UTC、以 `Z` 结束），重试时必须保留原字节。
 - Backend/Web 与 `product_version` 完全同号；每端恰好一个官方 GHCR primary。完整版本 tag、index digest、各平台 manifest digest 必须一致；mirror 使用同一构建的完整映射和 qualification。
 - 两端 `verified` 平台集合必须相同且非空。构建出来但未完整实测的平台标为 `unverified`；构建支持 arm64 不代表产品已承诺 arm64。
-- 每个支持平台都必须有 `pair_install`、`upgrade`、`recovery`、`ai_write_consistency` 四类配对证据；两端各有 `component_ci`。全部证据绑定两个源码 SHA；配对证据同时绑定两个 primary index digest 和平台。源码 CI 的 digest/platform 为 null；产物 CI 仅填写被测组件的 index digest 和已构建平台。
+- 每个支持平台都必须有 `pair_install`、`recovery`、`ai_write_consistency` 三类配对证据，两端各有 `component_ci`。升级证据按下表核对。全部证据绑定两个源码 SHA，配对证据同时绑定两个 primary index digest 和平台。源码 CI 的 digest/platform 为 null，产物 CI 仅填写被测组件的 index digest 和已构建平台。
 - 0.1.6 的升级来源只允许实际验证的 0.1.5。CLI 最低候选为 0.1.16，minimum 必须在 tested_versions 中；不承诺未列出的未来 CLI。方法为 `manual_digest_override`，不代表 CLI 自动解析清单。App/Desktop 均为 `not_released`，verified 数组为空。
 - Docs series 匹配产品 major.minor，snapshot_url 固定已审阅的 Docs commit。限制说明不能豁免必需门禁，也不能包含凭据或业务数据。
 
-`tests/fixtures/product_release/` 中的数据是合成的规则测试样本，其 SHA、报告和版本组合不是已发布产品的证据。
+## 独立安装和升级
+
+从产品 0.2.0 起，在线核验和上传要求产品清单 v2。离线读取 v1 时仍按原格式解释。产品清单版本与组件构建记录的版本分别核验。
+
+| 格式 | `upgrade.from_versions` | 每个 verified 平台的升级证据 |
+| --- | --- | --- |
+| v1 | 至少一个来源 | 必须有 `upgrade`，保留原有规则 |
+| v2，`upgrade.policy` 为 `fresh_install_only` | 必须是空数组 | 禁止 `upgrade` |
+| v2，`upgrade.policy` 为 `supported` | 至少一个已发布且早于目标的来源，不得重复 | 每个来源各一条 `upgrade`，以 `from_version` 绑定 |
+
+v2 只有升级证据能带 `from_version`。例如两个来源和两个支持平台需要四份独立升级报告，各自的 URL 和内容摘要不得重复。在线核验会从每个来源的 Backend 公开正式 Release 读取唯一的 `release.json`，校验原清单、产品版本、早于本次交付的发布时间和所覆盖的平台。历史附件只校验一次，不递归下载整条升级链的报告。
+
+**产品 0.2.0 采用独立安装。** 清单填写 `fresh_install_only`、空来源、数据库目标 `e020ac100006` 和维护模式 `maintenance`。按[受控安装手册](CONTROLLED-INSTALL.md)从空库建立环境。必须保留安装和恢复说明、限制及对应证明。请勿直接在 0.1.6 业务库上执行该流程。CLI 的最低及实测版本均为 0.1.16，使用 `manual_digest_override` 固定镜像。App、Desktop 均为 `not_released`。
+
+`tests/fixtures/product_release/` 中的数据仅为合成规则测试样本。
 
 ## 离线与在线校验
 
@@ -24,7 +38,7 @@
 uv run --locked python -m tools.ops.check_product_release .local/artifacts/release.draft.json
 ```
 
-离线校验成功输出 `offline: passed`、`online: not_run`。未完成草稿应失败；离线通过也不能证明镜像真实存在、报告确实通过或业务可以部署。
+离线校验成功输出 `offline: passed`、`online: not_run`。离线、在线和上传结果均返回实际的 `schema_version`。离线通过不能证明镜像真实存在、报告确实通过或业务可以部署。
 
 在线核验额外需要已登录官方 GitHub 的 `gh`、可用的 Skopeo、网络和本地临时目录。只读核验不需要业务数据库或业务凭据：
 

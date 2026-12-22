@@ -25,6 +25,14 @@ def integer_id(value):
     return str(value)
 
 
+def verified_platforms(doc):
+    # Validation has already proved that both components support the same platforms.
+    primary = check.primary(doc["components"]["backend"])
+    return {
+        p["platform"] for p in primary["platforms"] if p["qualification"] == "verified"
+    }
+
+
 class Sources:
     def __init__(self, *, allowed_mirrors=()):
         self.allowed_mirrors = set(allowed_mirrors)
@@ -152,7 +160,7 @@ class Sources:
             raise ValueError("Public image download failed") from None
 
     def verify(self, doc, work_dir):
-        doc = check.validate(json.dumps(doc).encode())
+        doc = check.validate_for_delivery(json.dumps(doc).encode())
         require(work_dir is not None, "Online verification requires a work directory")
         # All destinations are vetted before the first request or pull.
         for component in doc["components"].values():
@@ -169,6 +177,8 @@ class Sources:
         )
         work_dir.mkdir(parents=True, exist_ok=True)
         try:
+            if doc["schema_version"] == 2 and doc["upgrade"]["policy"] == "supported":
+                self.verify_upgrade_sources(doc, published)
             records = []
             for key, component in doc["components"].items():
                 peer = doc["components"]["web" if key == "backend" else "backend"]
@@ -210,6 +220,24 @@ class Sources:
                     )
         except (KeyError, TypeError, IndexError, UnicodeError, SyntaxError):
             raise ValueError("Release source response is malformed") from None
+
+    def verify_upgrade_sources(self, doc, published):
+        """Check public product attachments once, without traversing release history."""
+        repo = check.REPOS["backend"]
+        for origin in doc["upgrade"]["from_versions"]:
+            release = self.release(repo, "v" + origin)
+            previous = check.validate_for_delivery(
+                self.asset(repo, release, "release.json")
+            )
+            require(
+                previous["product_version"] == origin
+                and datetime.fromisoformat(previous["published_at"]) < published,
+                "Upgrade source is not an earlier published product",
+            )
+            require(
+                verified_platforms(doc) <= verified_platforms(previous),
+                "Upgrade source lacks a verified target platform",
+            )
 
     def verify_component(self, key, component, published, work_dir, *, peer=None):
         repo, sha, tag = component["repository"], component["commit"], component["tag"]
