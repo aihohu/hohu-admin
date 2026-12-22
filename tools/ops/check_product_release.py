@@ -16,6 +16,7 @@ from tools.ops import release_registry as registry
 from tools.ops import sync_image_mirror as mirror
 
 SCHEMA = Path(__file__).with_name("schemas") / "product-release-v1.schema.json"
+SCHEMAS = {1: SCHEMA, 2: SCHEMA.with_name("product-release-v2.schema.json")}
 REPOS = {"backend": "aihohu/hohu-admin", "web": "aihohu/hohu-admin-web"}
 DOCS = "aihohu/hohu-admin-docs"
 OFFICIAL = {*REPOS.values(), DOCS, "aihohu/hohu-cli"}
@@ -130,9 +131,12 @@ def version(value):
     return tuple(int(part) for part in value.split("."))
 
 
-def validate(raw):
+def _decode_manifest(raw):
     value = decode(raw)
-    schema = json.loads(SCHEMA.read_text(encoding="utf8"))
+    require(isinstance(value, dict), "Manifest must be an object")
+    number = value.get("schema_version")
+    require(type(number) is int and number in SCHEMAS, "Unsupported manifest version")
+    schema = json.loads(SCHEMAS[number].read_text(encoding="utf8"))
     strict = validators.extend(
         Draft202012Validator,
         type_checker=Draft202012Validator.TYPE_CHECKER.redefine(
@@ -142,7 +146,37 @@ def validate(raw):
     strict.check_schema(schema)
     error = next(strict(schema, format_checker=FORMATS).iter_errors(value), None)
     # Never include arbitrary values (which could contain credentials) in diagnostics.
-    require(error is None, "Manifest does not satisfy the v1 schema")
+    require(error is None, f"Manifest does not satisfy the v{number} schema")
+    return value
+
+
+def _validate_upgrade_matrix(value, supported):
+    """The v2 upgrade proof identity is (source product, target platform)."""
+    target = version(value["product_version"])
+    origins = value["upgrade"]["from_versions"]
+    require(
+        all(version(origin) < target for origin in origins),
+        "Upgrade sources must precede the target",
+    )
+    remaining = {(origin, platform) for origin in origins for platform in supported}
+    urls, digests = set(), set()
+    for proof in value["evidence"]:
+        if proof["kind"] != "upgrade":
+            continue
+        key = proof["from_version"], proof["platform"]
+        require(key in remaining, "Unexpected or duplicate upgrade proof")
+        remaining.remove(key)
+        require(
+            proof["url"] not in urls and proof["sha256"] not in digests,
+            "Upgrade proof must be distinct for each source and platform",
+        )
+        urls.add(proof["url"])
+        digests.add(proof["sha256"])
+    require(not remaining, "Missing upgrade proof for source and platform")
+
+
+def validate(raw):
+    value = _decode_manifest(raw)
     product = value["product_version"]
     support = {}
     for key, component in value["components"].items():
@@ -222,8 +256,13 @@ def validate(raw):
                 )
             pair.add((evidence["kind"], evidence["platform"]))
     require(ci == set(REPOS), "Missing component CI evidence")
+    required_kinds = PAIR_KINDS
+    if value["schema_version"] == 2:
+        _validate_upgrade_matrix(value, support["backend"])
+        if value["upgrade"]["policy"] == "fresh_install_only":
+            required_kinds = PAIR_KINDS - {"upgrade"}
     require(
-        pair == {(kind, p) for p in support["backend"] for kind in PAIR_KINDS},
+        pair == {(kind, p) for p in support["backend"] for kind in required_kinds},
         "Missing supported-platform evidence",
     )
     docs = value["docs"]
@@ -264,6 +303,20 @@ def validate(raw):
                 "Client proof does not cover this product",
             )
             source_url(proof["proof_url"])
+    if value["schema_version"] == 2 and product == "0.2.0":
+        require(
+            value["upgrade"]["policy"] == "fresh_install_only"
+            and value["upgrade"]["database_revision"] == "e020ac100006",
+            "0.2.0 requires an independent install at its qualified revision",
+        )
+        require(
+            cli["tested_versions"] == ["0.1.16"],
+            "Unqualified CLI for 0.2.0",
+        )
+        require(
+            all(c["status"] == "not_released" for c in value["clients"].values()),
+            "No released clients are qualified for 0.2.0",
+        )
     if product == "0.1.6":
         require(
             value["upgrade"]["from_versions"] == ["0.1.5"],
@@ -283,10 +336,18 @@ def validate(raw):
     return value
 
 
+def validate_for_delivery(raw):
+    """Retain offline v1 semantics without letting new releases bypass v2."""
+    value = validate(raw)
+    if version(value["product_version"]) >= (0, 2, 0):
+        require(value["schema_version"] == 2, "Product delivery requires manifest v2")
+    return value
+
+
 def check_file(path, *, sources=None, work_dir=None):
     value = validate(path.read_bytes())
     result = {
-        "schema_version": 1,
+        "schema_version": value["schema_version"],
         "offline": "passed",
         "online": "not_run",
         "product_version": value["product_version"],
