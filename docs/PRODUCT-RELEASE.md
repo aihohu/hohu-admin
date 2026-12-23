@@ -49,9 +49,11 @@ uv run --locked python -m tools.ops.check_product_release .local/artifacts/relea
 
 若原构建启用了 ACR，必须为该清单的每个 ACR 镜像显式增加 `--allow-mirror 完整仓库名`。只接受已有同步工具允许的 Alibaba Cloud 域名及匹配组件名；清单不能自行扩充来源白名单。
 
-核验包括：
+[Web 首次交付补发](RELEASE.md#web-首次交付补发)使用组件构建记录 v3 和产品清单 v2。Web 的 `commit` 保留原应用 SHA，`build_run_url` 填写真实成功构建的新运行。原标注标签仍指向原应用，注释中的运行负责创建标签。核验器分别验证原中断运行和新运行、控制器提交中的计划和 Dockerfile、首次构建与 CI。必须显式允许 `registry.cn-beijing.aliyuncs.com/hohu/hohu-admin-web`，不得用其他镜像目标替代。已交付的 Backend 沿用原记录。
 
-1. 官方仓库附注 tag 的 commit 和原 Actions run；main 上 Release workflow 的原 attempt 1 成功构建及适用发布资格任务。组件公开 Release 的 `component-build.json`、`component-delivery.json` 必须匹配原 run、提交、镜像和摘要。
+核验包括以下项目。
+
+1. 官方仓库附注 tag 的提交和创建标签的运行，以及 main 上实际负责构建的 Release 运行首次尝试及适用的资格任务。组件公告的 `component-build.json`、`component-delivery.json` 必须匹配实际构建运行、应用提交、镜像和摘要。
 2. 固定源码的版本、CHANGELOG 和锁文件。Backend 检查 uv.lock 根包版本；pnpm lockfile 没有应用自身版本字段，Web 检查根 importer 存在，并依赖同 SHA 的完整前端 CI 校验依赖/构建。
 3. Backend 实际 Alembic 源码链有唯一目标 head，无缺失父节点、环或断开的分支。使用 AST 读取元数据，不运行迁移文件。
 4. 每个主镜像及 mirror 的完整 tag、index、运行平台 manifest 和匿名完整镜像下载；下载后再次核对 tag。失败、冲突、漂移、权限或来源未知都停止。

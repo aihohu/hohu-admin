@@ -12,6 +12,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
+from tools.ops import release_recovery as recovery
 from tools.ops import release_registry as registry
 from tools.ops import sync_image_mirror as mirror
 from tools.ops.release_tag import GitHub, manage_tag
@@ -48,7 +49,12 @@ def identity(repository, sha, tag, run_id, target, *, provenance=None):
         "source_image": source,
         "mirror_image": target,
     }
-    if provenance is not None:
+    if isinstance(provenance, dict) and provenance.get("channel") == recovery.CHANNEL:
+        result["provenance"] = recovery.validate_identity(
+            provenance, repository, sha, tag, run_id, target
+        )
+        result["schema_version"] = 3
+    elif provenance is not None:
         result["provenance"] = validate_provenance(provenance, repository, tag)
         result["schema_version"] = 2
     return result
@@ -94,7 +100,7 @@ def environment_identity():
 
 
 def controller_commit(expected):
-    if expected["schema_version"] == 2:
+    if expected["schema_version"] in (2, 3):
         return expected["provenance"]["controller_sha"]
     return expected["source_sha"]
 
