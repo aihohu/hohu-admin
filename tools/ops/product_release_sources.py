@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 
 from tools.ops import check_product_release as check
 from tools.ops import release_build as build
+from tools.ops import release_recovery as recovery
 from tools.ops import release_registry as registry
 from tools.ops import stable_release as stable
 from tools.ops import sync_image_mirror as mirror
@@ -192,6 +193,11 @@ class Sources:
                     all(record["schema_version"] == 2 for record in records),
                     "A stable hotfix requires the paired stable channel",
                 )
+            if any(record["schema_version"] == 3 for record in records):
+                require(
+                    doc["schema_version"] == 2,
+                    "Web first delivery requires a v2 product manifest",
+                )
             self.verify_migrations(
                 doc["components"]["backend"]["commit"],
                 doc["upgrade"]["database_revision"],
@@ -256,10 +262,6 @@ class Sources:
             and annotation["object"].get("sha") == sha,
             "Release tag source mismatch",
         )
-        require(
-            annotation["message"].strip() == message,
-            "Release tag does not belong to the declared build run",
-        )
         release = self.release(repo, tag)
         record_raw = self.asset(repo, release, "component-build.json")
         record = check.decode(record_raw)
@@ -274,6 +276,27 @@ class Sources:
         )
         record = build.validate_record(record_raw, expected)
         controller_sha = build.controller_commit(expected)
+        if record["schema_version"] == 3:
+            # The original tag and the first successful build have separate owners.
+            plan = record["provenance"]["plan"]
+            require(
+                key == "web"
+                and target is not None
+                and plan["tag_run_id"] != run_id
+                and plan["tag_object"] == ref["object"]["sha"],
+                "Wrong Web first-delivery origin or mirror",
+            )
+            recovery.verify_files(
+                plan,
+                self.content(repo, controller_sha, recovery.PLAN),
+                self.content(repo, controller_sha, "Dockerfile"),
+            )
+            recovery.verify_origin(plan, lambda path: self.request(repo, path))
+        else:
+            require(
+                annotation["message"].strip() == message,
+                "Release tag does not belong to the declared build run",
+            )
         if record["schema_version"] == 2:
             provenance = record["provenance"]
             require(
@@ -307,6 +330,18 @@ class Sources:
             if key == "backend"
             else "Verify release source / Check and build frontend",
         ]
+        if record["schema_version"] == 3:
+            require(
+                type(run["run_number"]) is int
+                and run["run_number"] == plan["delivery_run_number"],
+                "Web first delivery was not built by the approved run",
+            )
+            needed.extend(
+                [
+                    "Validate web release request",
+                    "Create release tag after frontend verification",
+                ]
+            )
         if record["schema_version"] == 2:
             needed.append("Validate web release request")
             if key == "backend":
@@ -326,6 +361,13 @@ class Sources:
                 len(matches) == 1, "Required original release job missing or ambiguous"
             )
             job = matches[0]
+            if record["schema_version"] == 3:
+                require(
+                    integer_id(job["run_id"]) == run_id
+                    and type(job["run_attempt"]) is int
+                    and job["run_attempt"] == 1,
+                    "Web first-delivery job belongs to another run or attempt",
+                )
             require(
                 job["head_sha"] == controller_sha
                 and job["status"] == "completed"
