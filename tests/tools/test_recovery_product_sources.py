@@ -155,6 +155,17 @@ class RecoveryProductSourcesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.verify(recovered_world(mirror=False))
 
+    def test_generic_mirror_allowlist_cannot_expand_first_delivery(self):
+        for other in (
+            ACR.replace("beijing", "shanghai"),
+            ACR.replace("/hohu/", "/other/"),
+        ):
+            with self.subTest(target=other), patch(__name__ + ".ACR", other):
+                world = recovered_world()
+                self.assertIn(other, world.allowed_mirrors)
+                with self.assertRaisesRegex(ValueError, "First delivery"):
+                    self.verify(world)
+
     def test_original_tag_and_cancelled_run_cannot_be_substituted(self):
         for mutation in ("message", "source", "object", "success", "old_url"):
             w = recovered_world()

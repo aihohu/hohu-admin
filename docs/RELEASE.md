@@ -53,7 +53,7 @@
 
 发布使用仓库自带的 `GITHUB_TOKEN`，无需新增 PAT。默认仅授予 `contents: read`，镜像任务授予 `packages: write`，创建 Tag 和公告的任务授予 `contents: write`。沿用 `docker` Environment 的保护规则，需允许默认分支使用该环境，并允许发布任务创建版本 Tag。各阶段在同一工作流内衔接，不依赖创建 Tag 或 Release 后再次触发 Actions。
 
-正式构建仅允许原运行的第一次尝试。`run_attempt > 1` 会在构建准备前失败，包括 **Re-run all jobs** 和失败构建的 **Re-run failed jobs**；即便确认尚未上传，也不重新构建同号版本。测试模式仍使用每次尝试唯一的测试标签。
+普通正式构建仅允许原运行的第一次尝试。`run_attempt > 1` 会在构建准备前失败，包括 **Re-run all jobs** 和失败构建的 **Re-run failed jobs**；即便确认尚未上传，也不重新构建同号版本。测试模式仍使用每次尝试唯一的测试标签。Web 首次交付中断另见[受控补发](#web-首次交付补发)。
 
 首次构建前，[release_registry.py](../tools/ops/release_registry.py) 建立认证上下文并读取仓库，检查 GHCR 与启用的 ACR 完整版本引用；仅明确的 `404 / MANIFEST_UNKNOWN` 允许继续。匿名成功、401/403、普通404、超时、限流和响应损坏都不能解释为不存在。已存在的任何完整版本都拒绝新构建。仓库必须预先可认证查询；HTTP认证只接受同源HTTPS入口；北京ACR另允许其已核实的精确认证入口 `https://dockerauth.cn-hangzhou.aliyuncs.com/auth`，该例外仅绑定 `registry.cn-beijing.aliyuncs.com`。其他外部入口、带查询参数或凭据的地址均拒绝，不带凭据跟随重定向。
 
@@ -62,13 +62,23 @@
 - 构建成功时，[release_build.py](../tools/ops/release_build.py) 核验源index和平台子manifest，保存 `component-build.json` 到唯一的 `component-build-<run_id>-1` Actions artifact。记录绑定仓库、源码SHA、完整版本、原run/attempt、源index digest、两种平台子digest、镜像目标及构建前不存在证明。上传失败使build job失败，不能恢复。
 - 仅当第一次build job成功，才可在**同一原运行**重试失败的 ACR/公告任务。恢复从固定artifact读取，验证原job结果、工作流来源、artifact归属/时间/保留状态及压缩包SHA256，严格验证记录后重新核对源tag和digest。不能手输digest、使用其他run的记录或从当前标签猜测来源。
 - 完整目标版本已是同一digest时只核验，不再次上传；不同digest、来源完整tag漂移或查询未知时硬失败。复制ACK丢失后，重试先读回目标；只有原digest才能幂等继续，不能覆盖冲突。
-- 构建失败/取消且远端可能已有镜像、原成功记录缺失或过期、来源被改变、必须改代码或重建时，保留原版本和失败证据，确认写者停止，Backend/Web共同换新产品号。不得删除tag或artifact来重新使用旧版本。
+- 除下述 Web 首次交付例外，构建失败或取消、原成功记录缺失或过期、来源被改变、必须改应用代码或重建时，保留原版本和失败证据，确认写者停止，Backend/Web共同换新产品号。不得删除tag或artifact来重新使用旧版本。
 
 原记录在Actions保留90天。公告阶段重新验证产物与匿名完整OCI拉取，先创建或保留draft，按字节核对并上传原 `component-build.json` 和确定性的 `component-delivery.json`，然后发布并读回。两个附件是组件构建/交付证据，不是最终产品 `release.json`。同名同字节可继续，不同字节或查询未知则拒绝，永不clobber；已有正式公告正文保持。上传或公告回执丢失时，在同一原run重试读取既有事实，不重新构建。去密记录随Release长期保留，不能只依赖短期Actions artifact。
 
 同一运行可复用自身创建且仍指向原提交的 Git Tag；重新点击 Run workflow 会生成不同运行编号，已有 Tag 将被拒绝，即使提交 SHA 相同。这只是 Git Tag 的恢复规则，不替代上面的镜像状态判定。ACR未启用时可只交付GHCR；恢复时当前镜像配置必须与原记录一致，不能通过关闭镜像跳过已绑定的交付义务。
 
-Tag、镜像仓库和GitHub Release之间没有原子事务，失败不会自动删除Tag或回滚镜像；本流程不更新系列/latest。Tag已创建后，如需修改代码，应准备新版本；原运行的重试始终使用原提交。使用 `GITHUB_TOKEN` 创建 Tag 不会触发其他 `push` 工作流，Gitee 标签镜像可通过既有定时或手动同步补齐。
+Tag、镜像仓库和GitHub Release之间没有原子事务，失败不会自动删除Tag或回滚镜像；本流程不更新系列/latest。Tag已创建后，如需修改应用代码，应准备新版本；原运行的重试始终使用原提交。使用 `GITHUB_TOKEN` 创建 Tag 不会触发其他 `push` 工作流，Gitee 标签镜像可通过既有定时或手动同步补齐。
+
+### Web 首次交付补发
+
+仅适用于 Web 在创建标注标签后首次构建失败或取消。保留原始标签、运行及已交付的 Backend。普通发布和稳定通道保持原规则。
+
+1. 按 [Web 操作说明](https://github.com/aihohu/hohu-admin-web/blob/main/tools/ops/RELEASE-RECOVERY.md) 在控制器 PR 中审查计划。核对原应用 SHA、标签对象和注释、原运行及失败作业、Dockerfile 摘要和唯一的新运行序号。原源码 CI 与建标签任务必须成功，冻结和保存记录、镜像同步及公告任务必须跳过。原先成功构建后丢失证据的情况禁止补发。
+2. 核实原任务停写和唯一写者。执行受保护的只读预检，确认没有可见的同号公告，GHCR 和北京区 ACR 的官方仓库均经认证明确缺号。只读身份可能看不到草稿，正式构建前由有写权限的标签任务再次核对同号公告和草稿。地址、运行序号或主干变化时停止并复核。禁止用测试推送代替预检。
+3. 单独获得发布授权后从 Web 默认分支选择 `mode=release` 和 `channel=first-delivery`。版本必须匹配计划，两个来源 SHA 输入留空。控制器复核原标签，使用原应用完成 CI 与镜像构建，仅允许计划指定的新运行首次构建。构建前重新核验来源和目标。新构建失败即停止。
+4. 首次构建成功后，只能在同一次新运行重试失败的下游任务。Web 公告任务通过有写权限的身份枚举草稿，核对标签、应用提交、运行及构建记录摘要后按唯一公告 ID 恢复。只补传缺少的附件并按字节回读。已发布公告仅核验。遇到歧义、证据冲突或查询不完整时停止。
+5. 完成或放弃后另行移除现行计划。保留控制器提交和两段运行历史。完成[配套核验](PRODUCT-RELEASE.md)后，另行确认产品清单发布。
 
 ## 独立 0.1 热修复通道
 
