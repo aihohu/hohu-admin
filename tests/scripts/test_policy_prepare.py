@@ -2,11 +2,12 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
+from app.component_version import VERSION
 from app.core.exceptions import BusinessException
 from app.core.field_policy import Catalog
 from app.core.field_policy.console_origin import console_authority
@@ -16,9 +17,23 @@ from tools.ops.policy_preparation_identity import PreparationSessions
 from tools.ops.policy_prepare import (
     PolicyPreparation,
     PreparationCommand,
+    _evidence,
     create_app,
     require_normal_resume,
 )
+
+
+async def test_bootstrap_proof_uses_the_running_backend_version():
+    guard = Mock()
+    guard._record.return_value = {}
+    guard.require_quiescent = AsyncMock()
+    guard.manifest = SimpleNamespace(
+        deployment_id="test", build_sha="a" * 40, digest="b" * 64
+    )
+    proof = await _evidence(guard, None, True)
+    assert proof.component_version == VERSION
+    assert proof.build_sha == guard.manifest.build_sha
+    guard.require_quiescent.assert_awaited_once()
 
 
 def test_duplicate_rule_alias_is_rejected():

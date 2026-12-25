@@ -7,6 +7,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from app.component_version import VERSION
 from tools.ops.policy_preparation_assets import PreparationAssets
 
 
@@ -19,7 +20,7 @@ async def test_standard_console_entry_serves_same_verified_role_route(tmp_path):
         json.dumps(
             {
                 "protocol": "field-management/2",
-                "version": "0.2.0",
+                "version": VERSION,
                 "sourceCommit": "b" * 40,
                 "files": {"index.html": hashlib.sha256(content).hexdigest()},
             }
@@ -47,7 +48,7 @@ def bundle(tmp_path):
     (tmp_path / "index.html").write_bytes(content)
     manifest = {
         "protocol": "field-management/2",
-        "version": "0.2.0",
+        "version": VERSION,
         "sourceCommit": "b" * 40,
         "files": {"index.html": hashlib.sha256(content).hexdigest()},
     }
@@ -58,7 +59,7 @@ def bundle(tmp_path):
 
 
 def test_bundle_requires_matching_commit_and_hash(tmp_path):
-    bundle(tmp_path)
+    manifest = bundle(tmp_path)
     assert (
         PreparationAssets(tmp_path, "b" * 40)
         .read("index.html")[0]
@@ -66,6 +67,13 @@ def test_bundle_requires_matching_commit_and_hash(tmp_path):
     )
     with pytest.raises(ValueError):
         PreparationAssets(tmp_path, "c" * 40)
+    path = tmp_path / "policy-preparation.json"
+    series, patch = VERSION.rsplit(".", 1)
+    other = {**manifest, "version": f"{series}.{int(patch) + 1}"}
+    path.write_text(json.dumps(other), encoding="utf8")
+    with pytest.raises(ValueError, match="Incompatible"):
+        PreparationAssets(tmp_path, "b" * 40)
+    path.write_text(json.dumps(manifest), encoding="utf8")
     (tmp_path / "index.html").write_text("changed", encoding="utf8")
     with pytest.raises(ValueError):
         PreparationAssets(tmp_path, "b" * 40)

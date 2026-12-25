@@ -147,9 +147,11 @@ async def require_tool_sources(
         if tool == "dept.list":
             query("system.dept", ("order_num", SORT))
     if tool == "user.create":
-        # The actual default role/department are server sources too.
-        add("system.role", "role_name", "role_code", "status")
-        add("system.dept", "dept_name", "status")
+        if args.get("role_assignment", "DEFAULT") == "DEFAULT":
+            add("system.role", "role_name", "role_code", "status")
+        if (dept := args.get("primary_dept_id")) is not None:
+            context.baselines["system.dept"] = (Dept.dept_id == dept,)
+            add("system.dept", "dept_name", "status")
     if preflight and tool.startswith(("role.", "dept.")):
         root = "roles" if tool.startswith("role.") else "departments"
         add("system.user", root)
@@ -165,15 +167,18 @@ async def require_tool_sources(
             readable=tuple(sorted(reads.get(obj, ()))),
             query=tuple(dict.fromkeys(queries.get(obj, ()))),
         )
-        context.delivery_domains.append(
-            await capture_domain(
-                db,
-                context,
-                obj,
-                readable=tuple(sorted(reads.get(obj, ()))),
-                queries=tuple(dict.fromkeys(queries.get(obj, ()))),
-            )
+        domain = await capture_domain(
+            db,
+            context,
+            obj,
+            readable=tuple(sorted(reads.get(obj, ()))),
+            queries=tuple(dict.fromkeys(queries.get(obj, ()))),
         )
+        # The selected role code and department ID are tenant-unique. A
+        # vacuous coverage proof cannot stand in for a missing source.
+        if tool == "user.create" and len(domain["records"]) != 1:
+            raise _error()
+        context.delivery_domains.append(domain)
     if tool in {"role.count", "dept.count"} and not context.delivery_domains:
         context.delivery_domains.append(
             await capture_domain(

@@ -4,14 +4,16 @@ from dataclasses import replace
 
 from sqlalchemy import or_, select
 
+from app.core.authorization_plan import ResourceKind
 from app.core.exceptions import AuthorizationException
+from app.core.field_policy import Access, resolve_fields
 from app.modules.system.field_policy.ai_plan import ai_query_plan, ai_write_fields
 from app.modules.system.field_policy.evaluator import (
     project_user_values,
-    resolve_record_fields,
     validate_write_fields,
 )
 from app.modules.system.field_policy.ordinary_catalog import production_catalog
+from app.modules.system.field_policy.relation_catalog import CREATE, READ
 from app.modules.system.field_policy.transfer_catalog import transfer_user_grants
 from app.modules.system.field_policy.user_fields import USER_FIELDS
 from app.modules.system.field_policy.user_list_policy import user_list_roles
@@ -20,6 +22,9 @@ from app.modules.system.models.user import User
 from app.modules.system.service.generic_field_policy_service import (
     generic_field_policy_service,
 )
+from app.modules.system.service.relation_field_write_guard import (
+    load_relation_write_context,
+)
 from app.modules.system.service.user_field_active import active_policy_grants
 from app.modules.system.service.user_field_context import (
     load_current_user,
@@ -27,7 +32,6 @@ from app.modules.system.service.user_field_context import (
 )
 from app.modules.system.service.user_query_coverage import assert_user_query_coverage
 from app.modules.system.service.user_read_service import _legacy_rules
-from app.utils.data_scope import resolve_data_scope_for_roles
 
 SUPPORTED = frozenset(
     {
@@ -62,6 +66,45 @@ def lookup_display_field(label):
 
 def _denied(code="FIELD_WRITE_DENIED"):
     return AuthorizationException("所需字段未获授权", error_code=code)
+
+
+async def _check_create(db, tx, tenant, version, args):
+    """Use the ordinary create authority, including its per-role target scope."""
+    fields = ai_write_fields("user.create", args)
+    dept = args.get("primary_dept_id")
+    if dept is not None and (type(dept) is not int or not 0 < dept < 2**63):
+        raise _denied()
+    proposed = set() if dept is None else {dept}
+    context = await load_relation_write_context(
+        db,
+        tx,
+        tenant=tenant,
+        actor_user_version=version,
+        facts={ResourceKind.USER_DEPTS: ()},
+        objects={"system.user"},
+        user_action="user.create",
+    )
+    try:
+        for access in (CREATE, Access("replace", "management.relations")):
+            context.write(
+                "system.user",
+                "new",
+                "user.create",
+                access,
+                fields[access.operation],
+                proposed_depts=proposed,
+            )
+    except AuthorizationException as exc:
+        if exc.error_code == "FIELD_POLICY_DENIED":
+            raise _denied() from exc
+        raise
+    # The AI confirmation also shows the proposed username in plain text.
+    record = context.record("system.user", "new", proposed_depts=proposed)
+    identity = resolve_fields(
+        production_catalog(), context.rules, record, "ai.tool.user.create", READ
+    )
+    if identity["user_name"].level != "plain":
+        raise _denied("FIELD_CONFIRMATION_FACTS_REQUIRED")
 
 
 class UserAIFields:
@@ -115,6 +158,13 @@ class UserAIFields:
     async def before(self, db, tx, *, tenant, version, tool, args, preflight):
         if tool not in SUPPORTED:
             return None
+        if preflight and isinstance(args, dict):
+            for name in ("user_email", "user_phone"):
+                if isinstance(args.get(name), str) and "*" in args[name]:
+                    raise _denied("FIELD_MASKED_INPUT_INVALID")
+        if preflight and tool == "user.create":
+            await _check_create(db, tx, tenant, version, args)
+            return None
         context = await self.context(
             db,
             tx,
@@ -135,53 +185,7 @@ class UserAIFields:
         if not preflight:
             return context
         requirements = ai_write_fields(tool, args)
-        for name in ("user_email", "user_phone"):
-            if isinstance(args.get(name), str) and "*" in args[name]:
-                raise _denied("FIELD_MASKED_INPUT_INVALID")
         ids = []
-        if tool == "user.create":
-            actor = await load_current_user(
-                db, tenant=tenant, actor_user_version=version
-            )
-            roles = []
-            dept_id = args.get("primary_dept_id")
-            for role in actor.roles:
-                if role.status != "1":
-                    continue
-                scope = await resolve_data_scope_for_roles(
-                    db, user=actor, roles=(role,), tenant=tenant
-                )
-                if scope.unbounded or (
-                    dept_id is not None
-                    and scope.accessible_dept_ids is not None
-                    and int(dept_id) in scope.accessible_dept_ids
-                ):
-                    roles.append(str(role.role_id))
-            for operation, fields in requirements.items():
-                decision = resolve_record_fields(
-                    catalog=USER_FIELDS,
-                    trusted_grants=context.grants,
-                    applicable_role_ids=frozenset(roles),
-                    operation=operation,
-                    purpose="management.relations"
-                    if operation == "replace"
-                    else "management.create",
-                    entrypoint="ai-tool",
-                )
-                validate_write_fields(
-                    supplied_paths=fields, decisions=decision, operation=operation
-                )
-            identity = resolve_record_fields(
-                catalog=USER_FIELDS,
-                trusted_grants=context.grants,
-                applicable_role_ids=frozenset(roles),
-                operation="read",
-                purpose="management.read",
-                entrypoint="ai-tool",
-            )
-            if identity.fields["user_name"].read != "plain":
-                raise _denied("FIELD_CONFIRMATION_FACTS_REQUIRED")
-            return context
         if args.get("user_id") is not None:
             ids = [int(args["user_id"])]
         elif tool == "user.batch_delete":

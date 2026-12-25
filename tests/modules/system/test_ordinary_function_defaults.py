@@ -3,12 +3,14 @@
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import insert, update
+from sqlalchemy import delete, insert, select, update
 
+from app.constants import USER_ROLE_CODE
 from app.core.authorization_plan import LockMode, ResourceKind, TenantLock
 from app.core.exceptions import BusinessException
 from app.core.field_policy import Access
 from app.db.base import role_menus, user_depts, user_roles
+from app.modules.ai.service.delivery_source_guard import require_tool_sources
 from app.modules.system.models.dept import Dept
 from app.modules.system.models.menu import Menu
 from app.modules.system.models.role import Role
@@ -24,6 +26,7 @@ from app.modules.system.service.relation_field_write_guard import (
     load_relation_write_context,
 )
 from app.modules.system.service.transfer_relation_sources import require_import_sources
+from app.modules.system.service.user_ai_fields import user_ai_fields
 from tests.modules.system.test_authorization_business_owner import business as business
 from tests.modules.system.test_authorization_system_candidate import TENANT
 from tests.modules.system.test_authorization_system_candidate import (
@@ -33,6 +36,7 @@ from tests.modules.system.test_authorization_transaction_barriers import (
     plan_sessions as plan_sessions,
 )
 from tests.modules.system.test_ordinary_field_active import activate
+from tests.modules.system.test_relation_field_writes import activate_relations
 
 
 async def primary(plain):
@@ -164,6 +168,153 @@ async def test_creation_relations_follow_function_without_unlocking_credentials(
                 ("password",),
                 proposed_depts={401},
             )
+
+
+async def add_chat_and_default_role(db, *, actor_role):
+    await db.execute(
+        insert(Role).values(
+            tenant_id=0,
+            role_id=502,
+            role_name="member",
+            role_code=USER_ROLE_CODE,
+            data_scope="1",
+            status="1",
+        )
+    )
+    await db.execute(
+        insert(Menu).values(
+            tenant_id=0,
+            menu_id=9010,
+            menu_name="chat",
+            menu_type="F",
+            permission="ai:chat:use",
+            status="1",
+        )
+    )
+    await db.execute(
+        insert(role_menus).values(tenant_id=0, role_id=actor_role, menu_id=9010)
+    )
+
+
+async def test_ai_create_cannot_borrow_sensitive_fields_from_a_role_without_add(
+    system_sessions, monkeypatch
+):
+    factory, plain = system_sessions
+    await activate_relations(system_sessions, monkeypatch)
+    async with plain.begin() as db:
+        # Only 201 has an explicit password grant. 502 can create ordinary
+        # fields and assign roles, but cannot supply the password itself.
+        await db.execute(
+            update(Role).where(Role.role_id == 201).values(role_code="FIRST")
+        )
+        await db.execute(
+            update(Tenant)
+            .where(Tenant.tenant_id == 0)
+            .values(function_field_defaults=True)
+        )
+        await add_chat_and_default_role(db, actor_role=201)
+        await db.execute(
+            insert(user_roles).values(tenant_id=0, user_id=101, role_id=502)
+        )
+        for code in ("system:user:role-auth", "system:user:add"):
+            mid = (
+                await db.scalars(select(Menu.menu_id).where(Menu.permission == code))
+            ).one()
+            await db.execute(
+                insert(role_menus).values(tenant_id=0, role_id=502, menu_id=mid)
+            )
+
+    async def check():
+        async with (
+            factory() as db,
+            transactions.scope(db, tenants=(TenantLock(0),)) as tx,
+        ):
+            await user_ai_fields.before(
+                db,
+                tx,
+                tenant=TENANT,
+                version=1,
+                tool="user.create",
+                args={"user_name": "newmember"},
+                preflight=True,
+            )
+
+    await check()
+    async with plain.begin() as db:
+        await db.execute(update(Role).where(Role.role_id == 201).values(data_scope="5"))
+    with pytest.raises(BusinessException) as scoped:
+        await check()
+    assert scoped.value.error_code == "FIELD_WRITE_DENIED"
+    async with plain.begin() as db:
+        await db.execute(update(Role).where(Role.role_id == 201).values(data_scope="1"))
+        await db.execute(
+            delete(role_menus).where(
+                role_menus.c.role_id == 201,
+                role_menus.c.menu_id.in_(
+                    select(Menu.menu_id).where(Menu.permission == "system:user:add")
+                ),
+            )
+        )
+    with pytest.raises(BusinessException) as missing:
+        await check()
+    assert missing.value.error_code == "FIELD_WRITE_DENIED"
+
+
+async def test_ai_create_sources_are_limited_to_the_chosen_relations(fresh):
+    factory, plain = fresh
+    async with plain.begin() as db:
+        await add_chat_and_default_role(db, actor_role=501)
+        await db.execute(
+            insert(Dept).values(
+                tenant_id=0, dept_id=402, dept_name="other", ancestors="0", status="1"
+            )
+        )
+
+    async def sources(**args):
+        async with (
+            factory() as db,
+            transactions.scope(db, tenants=(TenantLock(0, LockMode.SHARED),)) as tx,
+        ):
+            with bounded_authorization_reads(db):
+                context = await require_tool_sources(
+                    db,
+                    tx,
+                    tenant=TENANT,
+                    version=1,
+                    tool="user.create",
+                    args={"user_name": "proposed", **args},
+                    preflight=True,
+                )
+            return {
+                d["object_id"]: d["records"]
+                for d in context.delivery_domains
+                if d["records"]
+            }
+
+    assert await sources(primary_dept_id=401) == {
+        "system.role": ["502"],
+        "system.dept": ["401"],
+    }
+    assert await sources(role_assignment="NONE") == {}
+    with pytest.raises(BusinessException) as absent:
+        await sources(primary_dept_id=499)
+    assert absent.value.error_code == "FIELD_READ_DENIED"
+    async with plain.begin() as db:
+        await db.execute(
+            delete(role_menus).where(
+                role_menus.c.role_id == 501,
+                role_menus.c.menu_id == 9006,
+            )
+        )
+        await db.execute(
+            insert(user_roles).values(tenant_id=0, user_id=101, role_id=502)
+        )
+        await db.execute(
+            insert(role_menus).values(tenant_id=0, role_id=502, menu_id=9006)
+        )
+    with pytest.raises(BusinessException) as missing:
+        await sources()
+    assert missing.value.error_code == "FIELD_READ_DENIED"
 
 
 async def test_import_department_matching_requires_same_role_and_full_source_scope(

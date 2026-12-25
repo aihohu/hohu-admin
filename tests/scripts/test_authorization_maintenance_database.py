@@ -12,6 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.component_version import VERSION
 from app.core.exceptions import BusinessException
 from app.db.session import engine
 from tools.ops import authorization_maintenance as ops
@@ -236,6 +237,7 @@ async def test_observation_requires_stopped_process_and_closed_database(
                 await guard.observe(processes)
             await processes.stop()
             evidence = await guard.observe(processes)
+            assert evidence.component_version == VERSION
             assert evidence.active_writer_count == 0
             assert evidence.ingress_fenced is True
             assert evidence.stopped_surfaces == {

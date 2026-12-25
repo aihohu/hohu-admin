@@ -11,6 +11,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from app.component_version import VERSION
 from tools.ops import release_build as build
 from tools.ops import release_registry as registry
 
@@ -144,14 +145,15 @@ def download(work, image, digest):
 
 def check(work):
     with stage("dispatch, configuration and source"):
-        expected = build.environment_identity()
+        tag = f"v{VERSION}"
+        expected = build.environment_identity({"RELEASE_TAG": tag, **os.environ})
         repo = expected["repository"]
         target = "registry.cn-beijing.aliyuncs.com/hohu/" + repo.split("/")[1]
         if (
             os.environ["DEFAULT_BRANCH"] != "main"
             or expected["schema_version"] != 1
             or expected["mirror_image"] != target
-            or expected["tag"] != "v0.2.0"
+            or expected["tag"] != tag
         ):
             raise ValueError("Invalid preflight context")
         for prefix in ("GHCR", "ACR"):

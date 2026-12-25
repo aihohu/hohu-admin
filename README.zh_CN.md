@@ -40,7 +40,7 @@
 
 ## 快速开始
 
-HoHu 0.2.0 可直接使用空数据库安装。请先阅读 [0.2 受控安装指南](docs/CONTROLLED-INSTALL.md)，准备配套的 Backend、Web、PostgreSQL 和 Redis。首次安装由宿主控制器迁移和初始化，随后在原后台地址完成租户权限配置。无需安装旧版。
+HoHu 0.2.1 可直接使用空数据库安装。请先阅读 [0.2 受控安装指南](docs/CONTROLLED-INSTALL.md)，准备配套的 Backend、Web、PostgreSQL 和 Redis。首次安装由宿主控制器迁移和初始化，随后在原后台地址完成租户权限配置。无需安装旧版。
 
 开发环境需要 Git、Python 3.12+、uv、Node.js 和 pnpm。单独开发 Web 时可连接已准备好的后端。
 
@@ -70,7 +70,7 @@ npx skills@latest add aihohu/hohu-skills
 
 ## 部署
 
-直接启动与 Docker Compose 均须先执行[受控安装](docs/CONTROLLED-INSTALL.md)。使用 Compose 时，在独立目录运行 `hohu deploy init`，复制[配套覆盖文件](deploy/controlled/docker-compose.override.yml)并配置固定镜像及存储。使用 HoHu CLI 0.1.16 时，只有宿主 `prepare` 和 `resume` 均成功后，才可执行 `hohu deploy --no-migrate`。默认初始化流程不适用于 0.2.0。
+直接启动与 Docker Compose 均须先执行[受控安装](docs/CONTROLLED-INSTALL.md)。使用 Compose 时，在独立目录运行 `hohu deploy init`，复制[配套覆盖文件](deploy/controlled/docker-compose.override.yml)并配置固定镜像及存储。使用 HoHu CLI 0.1.16 时，只有宿主 `prepare` 和 `resume` 均成功后，才可执行 `hohu deploy --no-migrate`。默认初始化流程不适用于 0.2.1。
 
 ## 技术栈与相关项目
 

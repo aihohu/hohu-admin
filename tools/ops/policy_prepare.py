@@ -19,6 +19,7 @@ from pydantic.alias_generators import to_camel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from app.component_version import VERSION
 from app.core.authorization_maintenance import (
     StoppedWritersEvidence,
     acquire_maintenance_fence,
@@ -136,7 +137,7 @@ async def _evidence(guard, processes, bootstrap):
     guard._save_observation(now, bootstrap=True)
     return StoppedWritersEvidence(
         guard.manifest.deployment_id,
-        "0.2.0",
+        VERSION,
         guard.manifest.build_sha,
         guard.manifest.digest,
         now,

@@ -10,6 +10,7 @@ import weakref
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from app.component_version import VERSION
 from app.core.exceptions import BusinessException
 
 _ACTIONS = frozenset(
@@ -71,7 +72,7 @@ async def acquire_maintenance_fence(observer, *, action, expected_build_sha, db=
         type(evidence) is not StoppedWritersEvidence
         or type(evidence.deployment_id) is not str
         or not 1 <= len(evidence.deployment_id) <= 128
-        or evidence.component_version != "0.2.0"
+        or evidence.component_version != VERSION
         or evidence.build_sha != expected_build_sha
         or type(evidence.manifest_digest) is not str
         or re.fullmatch(r"[0-9a-f]{64}", evidence.manifest_digest) is None

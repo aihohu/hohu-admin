@@ -46,6 +46,10 @@ async def capture_domain(
 
 
 async def capture_user_query(db, context, tool, args):
+    if tool == "user.create":
+        # Keep the tool/agent recheck even for NONE with no department. A
+        # proposed username does not depend on the tenant's existing users.
+        return [await capture_domain(db, context, "system.user", records=())]
     if tool not in {
         "user.list",
         "user.lookup",
@@ -57,7 +61,6 @@ async def capture_user_query(db, context, tool, args):
         "user.batch_delete",
         "user.update_roles",
         "user.update_dept",
-        "user.create",
     }:
         return []
     plan = ai_query_plan(tool, args)

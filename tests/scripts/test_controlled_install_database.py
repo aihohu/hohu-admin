@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import os
 from uuid import uuid4
 
 import openpyxl
@@ -10,21 +11,37 @@ import pytest
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
-from sqlalchemy import insert, text
+from sqlalchemy import insert, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from alembic import command
 from app.core import file_storage
+from app.core.authorization_plan import TenantLock
 from app.core.exceptions import BusinessException
 from app.core.security import get_password_hash
+from app.core.tenant import TenantContext
 from app.db import authorization_http, session
+from app.db.authorization_runtime import AuthorizationRuntime
 from app.db.base import role_menus, user_roles
 from app.db.request_session import RequestSession
 from app.main import app
+from app.modules.ai.service.delivery_source_guard import require_tool_sources
 from app.modules.system.models.menu import Menu
+from app.modules.system.models.tenant import Tenant
 from app.modules.system.models.user import User
+from app.modules.system.service.authorization_read_budget import (
+    bounded_authorization_reads,
+)
+from app.modules.system.service.authorization_transaction_service import (
+    authorization_transactions as transactions,
+)
+from app.modules.system.service.user_ai_fields import user_ai_fields
 from scripts.init_db import build_init_roles
-from tests.scripts.console_install_client import complete_install
+from tests.scripts.console_install_client import (
+    check_initial_business,
+    complete_install,
+    restrict_initial_creation,
+)
 from tests.scripts.test_authorization_maintenance_database import (
     deployment_database as deployment_database,
 )
@@ -58,11 +75,28 @@ def options(tmp_path, role, monkeypatch, admin, *, bootstrap):
     )
     monkeypatch.setenv("AUTHORIZATION_MAINTENANCE_PASSWORD", "Install-Test-123!")
     args = ["prepare", "--inventory", str(path), "--control-dir", str(tmp_path)]
-    bundle(tmp_path)
-    args += ["--policy-web-directory", str(tmp_path), "--policy-web-commit", "b" * 40]
+    directory = os.getenv("HOHU_INSTALL_WEB_DIST")
+    commit = os.getenv("HOHU_INSTALL_WEB_SHA")
+    if directory is None and commit is None:
+        bundle(tmp_path)
+        directory, commit = str(tmp_path), "b" * 40
+    if not directory or not commit:
+        raise ValueError("Supply both the Web distribution directory and source SHA")
+    args += ["--policy-web-directory", directory, "--policy-web-commit", commit]
     if bootstrap:
         args.append("--bootstrap")
     return install.arguments(args)
+
+
+def test_first_install_uses_selected_web_for_maintenance(tmp_path, monkeypatch):
+    web = tmp_path / "dist"
+    web.mkdir()
+    monkeypatch.setenv("HOHU_INSTALL_WEB_DIST", str(web))
+    monkeypatch.setenv("HOHU_INSTALL_WEB_SHA", "c" * 40)
+    args = options(tmp_path, "writer", monkeypatch, session.engine, bootstrap=True)
+    assert args.policy_web_directory == web
+    assert args.policy_web_commit == "c" * 40
+    assert not (tmp_path / "policy-preparation.json").exists()
 
 
 async def assert_closed(admin, writer, tmp_path):
@@ -253,6 +287,36 @@ async def assert_initial_management(client):
     await assert_initial_user_creation(client)
 
 
+async def check_ai_create(tenant_id, **extra):
+    runtime = AuthorizationRuntime(authorization_http.engine)
+    async with (
+        runtime.sessions() as db,
+        transactions.scope(db, tenants=(TenantLock(tenant_id),)) as tx,
+    ):
+        actor, version, code, revision = (
+            await db.execute(
+                select(
+                    User.user_id,
+                    User.auth_version,
+                    Tenant.tenant_code,
+                    Tenant.row_version,
+                )
+                .join(Tenant, Tenant.tenant_id == User.tenant_id)
+                .where(User.tenant_id == tenant_id, User.user_name == "admin")
+            )
+        ).one()
+        request = {
+            "tenant": TenantContext(tenant_id, code, actor, revision, "access_token"),
+            "version": version,
+            "tool": "user.create",
+            "args": {"user_name": "aimember", "role_assignment": "DEFAULT", **extra},
+            "preflight": True,
+        }
+        context = await user_ai_fields.before(db, tx, **request)
+        with bounded_authorization_reads(db):
+            await require_tool_sources(db, tx, user_context=context, **request)
+
+
 async def assert_initial_user_creation(client):
     form = await client.post("/system/user/write-form", json={})
     assert form.status_code == 200
@@ -282,49 +346,10 @@ async def assert_initial_user_creation(client):
         assert "password" not in record and "hashedPassword" not in record
         assert "New-Account-123!" not in listing.text + created.text
 
-    admin = next(r for r in roles if r["roleCode"] == "R_SUPER")
-    path = "/system/field-policy/roles/{}/objects/system.user".format(admin["roleId"])
-    doc = (await client.get(path)).json()["data"]
-    policy = doc["listPolicy"]
-    assert policy["sensitive"].pop("create") == ["password"]
-    draft = {
-        "expectedVersion": doc["headVersion"],
-        "expectedBindingVersion": doc["bindingVersion"],
-        "catalogDigest": doc["catalogDigest"],
-        "rules": doc["listRemainder"],
-        "listPolicy": policy,
-    }
-    preview = await client.post(path + "/preview", json=draft)
-    assert preview.status_code == 200
-    assert (await client.post("/system/user/write-form", json={})).json()["data"][
-        "canSubmit"
-    ]
-    saved = await client.post(
-        path + "/revisions",
-        json={
-            **draft,
-            "previewDigest": preview.json()["data"]["previewDigest"],
-            "requestId": str(uuid4()),
-            "reason": "Revoke initial password creation",
-        },
-    )
-    assert saved.status_code == 200
-    denied = await client.post(
-        "/system/user/add",
-        json={"userName": "afterrevoke", "password": "New-Account-123!", "status": "1"},
-    )
-    assert (denied.status_code, denied.json()["errorCode"]) == (
-        403,
-        "FIELD_POLICY_DENIED",
-    )
-    assert not (await client.post("/system/user/write-form", json={})).json()["data"][
-        "canSubmit"
-    ]
-    current = (await client.get(path)).json()["data"]["listPolicy"]
-    assert not current["sensitive"].get("create")
-
 
 async def assert_hosted_tenant_access(client, monkeypatch):
+    departments = (await client.get("/system/dept/tree")).json()["data"]
+    foreign_id = next(d["deptId"] for d in departments if d["deptName"] == "Pilot")
     monkeypatch.setattr(install.ops.settings, "TENANT_MODE", "hosted")
     monkeypatch.setattr(install.ops.settings, "TENANT_HOSTED_LOGIN_ENABLED", True)
 
@@ -387,8 +412,44 @@ async def assert_hosted_tenant_access(client, monkeypatch):
         (admin,) = response.json()["data"]["records"]
         assert admin["userName"] == "admin" and admin["userId"] != original["userId"]
         assert (await other.get("/platform/tenants")).status_code == 403
+        # Same role code in another tenant must not accept the first tenant's department.
+        form = {
+            "userName": "deptmember",
+            "password": "New-Account-123!",
+            "status": "1",
+            "deptIds": [{"deptId": foreign_id, "isPrimary": True}],
+        }
+        rejected = await other.post("/system/user/add", json=form)
+        assert (rejected.status_code, rejected.json().get("errorCode")) == (
+            400,
+            "USER_DEPT_NOT_AVAILABLE",
+        )
+        with pytest.raises(BusinessException) as cross_tenant:
+            await check_ai_create(
+                int(tenant["tenantId"]), primary_dept_id=int(foreign_id)
+            )
+        assert cross_tenant.value.error_code == "FIELD_READ_DENIED"
+        assert (await other.get("/system/user/list")).json()["data"]["total"] == 1
+        created = await other.post(
+            "/system/dept/add", json={"deptName": "Pilot", "status": "1"}
+        )
+        assert created.status_code == 200
+        local = (await other.get("/system/dept/tree")).json()["data"]
+        local_id = next(d["deptId"] for d in local if d["deptName"] == "Pilot")
+        assert local_id != foreign_id
+        tenant_id = int(tenant["tenantId"])
+        await check_ai_create(tenant_id, primary_dept_id=int(local_id))
+        form["deptIds"][0]["deptId"] = local_id
+        assert (await other.post("/system/user/add", json=form)).status_code == 200
         # Reuse both usernames. The source tenant revoked password creation above.
         await assert_initial_user_creation(other)
+        with pytest.raises(BusinessException) as sensitive:
+            await check_ai_create(tenant_id, user_phone="13800000000")
+        assert sensitive.value.error_code == "FIELD_WRITE_DENIED"
+        await restrict_initial_creation(other, "password")
+        with pytest.raises(BusinessException) as revoked:
+            await check_ai_create(tenant_id)
+        assert revoked.value.error_code == "FIELD_WRITE_DENIED"
     assert not (await client.post("/system/user/write-form", json={})).json()["data"][
         "canSubmit"
     ]
@@ -396,7 +457,7 @@ async def assert_hosted_tenant_access(client, monkeypatch):
 
 @pytest.mark.parametrize("bootstrap", [True, False])
 async def test_install_and_explicit_resume_preserve_data_and_application_access(
-    deployment_database, tmp_path, monkeypatch, bootstrap
+    deployment_database, tmp_path, monkeypatch, bootstrap, request
 ):
     admin, writer, role, _ = deployment_database
     if not bootstrap:
@@ -440,6 +501,13 @@ async def test_install_and_explicit_resume_preserve_data_and_application_access(
             client.headers["Authorization"] = "Bearer " + login.json()["data"]["token"]
             if bootstrap:
                 await assert_initial_management(client)
+                await check_initial_business(writer, tmp_path)
+                request.node.user_properties.append(
+                    (
+                        "install_web_commit",
+                        os.getenv("HOHU_INSTALL_WEB_SHA", "api-only"),
+                    )
+                )
             else:
                 denied = await client.get("/system/role/list")
                 assert (denied.status_code, denied.json()["errorCode"]) == (
