@@ -28,12 +28,15 @@ from app.modules.auth.service import get_current_user
 from app.modules.system.service.authorization_ai_tool_adapter import (
     system_ai_tool_adapter,
 )
+from tests.async_signals import wait_for_signal
 from tests.fixture_session import FixtureSessionLocal as AsyncSessionLocal
 from tests.modules.ai.test_atomic_completion_guards import PLATFORM, TENANT
 from tests.modules.ai.test_atomic_prepared_completion import (
     approve,
+    assert_success,
     authenticated_actor,
     count_real_handler,
+    observe,
 )
 from tests.modules.ai.test_atomic_prepared_completion import (
     completion_case as completion_case,
@@ -502,28 +505,41 @@ async def test_business_lock_serializes_lifecycle_contenders(
             await db.commit()
 
     pids = {}
+    lock_sql = asyncio.Event()
 
-    def observe_connection(connection, _cursor, _sql, _params, _context, _many):
+    def observe_connection(connection, _cursor, sql, _params, _context, _many):
         name = asyncio.current_task().get_name()
         if name in {"business-owner", "lifecycle-contender"}:
             pids[name] = connection.connection.driver_connection.get_server_pid()
+            if name == "lifecycle-contender" and (
+                "FOR UPDATE" in sql or "FOR SHARE" in sql
+            ):
+                lock_sql.set()
 
     event.listen(engine.sync_engine, "before_cursor_execute", observe_connection)
     approval = asyncio.create_task(approve(case), name="business-owner")
     bypass = None
     try:
-        await asyncio.wait_for(entered.wait(), 4)
-        bypass = asyncio.create_task(contend(), name="lifecycle-contender")
-        async with AsyncSessionLocal() as observer, asyncio.timeout(1.5):
-            while True:
-                if "lifecycle-contender" in pids:
+        # Admission and real DML precede any possible lock contention.
+        await wait_for_signal(
+            entered, approval, "business write before commit", seconds=15
+        )
+        async with AsyncSessionLocal() as observer:
+            await observer.connection()
+            bypass = asyncio.create_task(contend(), name="lifecycle-contender")
+            await wait_for_signal(lock_sql, bypass, "lifecycle lock SQL", seconds=4)
+            async with asyncio.timeout(1.5):
+                while True:
+                    if bypass.done():
+                        bypass.result()
+                        pytest.fail("Contender finished without waiting for business")
                     blockers = await observer.scalar(
                         select(func.pg_blocking_pids(pids["lifecycle-contender"]))
                     )
                     if pids["business-owner"] in blockers:
                         break
-                assert not bypass.done(), "Contender bypassed the business lock"
-                await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+            assert not approval.done() and not bypass.done()
         release.set()
         assert (await asyncio.wait_for(approval, 4)).data.status == "succeeded"
         if contender == "delete":
@@ -546,13 +562,12 @@ async def test_business_lock_serializes_lifecycle_contenders(
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", observe_connection)
         release.set()
-        await asyncio.gather(
-            approval, *([bypass] if bypass is not None else []), return_exceptions=True
-        )
-    async with AsyncSessionLocal() as db:
-        assert (await db.get(AiPreparedAction, case.action_id)).status == "succeeded"
-        assert (await db.get(AiOperationLog, case.log_id)).status == "success"
-    assert len(case.calls) == 1
+        tasks = [approval] if bypass is None else [approval, bypass]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert_success(case, await observe(case))
 
 
 async def test_soft_delete_checks_all_actions_before_expiring_any(
