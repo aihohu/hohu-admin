@@ -13,6 +13,7 @@ from app.modules.ai.models.conversation import AiConversation
 from app.modules.ai.models.message import AiMessage
 from app.modules.ai.models.operation_log import AiOperationLog
 from app.modules.ai.models.prepared_action import AiPreparedAction
+from app.modules.ai.service import delivery_source_revalidation
 from app.modules.ai.service.authorization_chat_candidate import chat_candidate
 from app.modules.ai.service.result_projection_service import result_projection_service
 from tests.fixture_session import FixtureSessionLocal
@@ -64,6 +65,28 @@ async def check_card(case):
     (cards,) = state["history"]
     (card,) = cards
     assert card["tool_call_id"] == case.tool_call_id and card["ok"] is True
+
+
+async def test_repair_reloads_each_source_action_once_per_transaction(
+    completion_case, monkeypatch
+):
+    case = completion_case
+    await lose_display(case, monkeypatch)
+    load = delivery_source_revalidation.load_delivery_context
+    actions = []
+
+    async def track(*args, **kwargs):
+        actions.append(kwargs["action"])
+        return await load(*args, **kwargs)
+
+    monkeypatch.setattr(delivery_source_revalidation, "load_delivery_context", track)
+    for _ in range(2):
+        actions.clear()
+        await get_authorization_runtime().chat.recover(
+            tenant=case.tenant, confirmation_id=case.confirmation_id
+        )
+        await check_card(case)
+        assert sorted(actions) == ["ai.tool.user.create", "delivery.message-read"]
 
 
 @pytest.mark.parametrize("periodic", [True, False])
@@ -148,20 +171,23 @@ async def test_inactive_assistant_is_not_repaired(completion_case, monkeypatch):
     assert_success(case, state)
 
 
-@pytest.mark.parametrize("block", ["deleted", "source", "corrupt", "revoked"])
+@pytest.mark.parametrize(
+    "block", ["deleted", "source", "corrupt", "revoked", "final_projection"]
+)
 async def test_repair_rechecks_current_authority_and_completion(
     completion_case, monkeypatch, block
 ):
     case = completion_case
     await lose_display(case, monkeypatch)
-    if block == "revoked":
+    if block in {"revoked", "final_projection"}:
         calls = []
         real = result_projection_service.authorize_result_projection
 
         async def revoked(*args, **kwargs):
             if "user.create" in kwargs["lineage"].tool_codes:
                 calls.append(True)
-                return False
+                if block == "revoked" or len(calls) > 1:
+                    return False
             return await real(*args, **kwargs)
 
         monkeypatch.setattr(
@@ -182,6 +208,8 @@ async def test_repair_rechecks_current_authority_and_completion(
     await sweep(periodic=False)
     if block == "revoked":
         assert calls
+    elif block == "final_projection":
+        assert len(calls) >= 2
     async with FixtureSessionLocal() as db:
         assert not await db.scalar(
             select(AiMessage.message_id).where(
