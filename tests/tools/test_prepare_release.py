@@ -142,8 +142,6 @@ class PrepareReleaseTests(unittest.TestCase):
         version = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))[
             "project"
         ]["version"]
-        if version != "0.2.0":
-            self.skipTest("0.2.0 installation contract")
         notes = runpy.run_path(str(TOOL))["prepare"](ROOT, "v" + version)
         controller = (ROOT / "tools/ops/controlled_install.py").read_text("utf-8")
         revision = controller.split('REVISION = "', 1)[1].split('"', 1)[0]

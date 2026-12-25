@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import insert, select, update
 
+from app.component_version import VERSION
 from app.core.authorization_maintenance import (
     StoppedWritersEvidence,
     acquire_maintenance_fence,
@@ -84,7 +85,7 @@ async def fence(db):
     async def observer():
         return StoppedWritersEvidence(
             "test",
-            "0.2.0",
+            VERSION,
             BUILD,
             "c" * 64,
             datetime.now(UTC),

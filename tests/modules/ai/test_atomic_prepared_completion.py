@@ -5,6 +5,7 @@ business/receipt split from the observer. Only uniquely owned rows are committed
 the fixture deletes those exact rows even when an invariant fails.
 """
 
+import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -23,6 +24,7 @@ from app.core.config import settings
 from app.core.exceptions import BusinessException
 from app.core.security import create_access_token
 from app.core.tenant import TenantContext
+from app.db.authorization_http import get_authorization_runtime
 from app.db.base import user_depts, user_roles
 from app.db.session import engine
 from app.modules.ai.agents.gateway import executor as gateway_executor
@@ -396,7 +398,7 @@ def assert_success(case: CompletionCase, state: dict[str, Any]) -> None:
 
 
 async def test_projection_failure_keeps_committed_business_action_and_audit(
-    completion_case, monkeypatch
+    completion_case, monkeypatch, caplog
 ):
     case = completion_case
     count_real_handler(case, monkeypatch)
@@ -408,14 +410,43 @@ async def test_projection_failure_keeps_committed_business_action_and_audit(
         projection_hits.append(True)
         raise InjectedCompletionFailure("chat projection failed after actual flush")
 
-    monkeypatch.setattr(chat_candidate, "recover", fail_projection)
-    await approve(case)
+    # Exercise the actual HTTP deadline independently of the time needed
+    # to reach the post-flush fault below.
+    cancelled = asyncio.Event()
+
+    async def stall(*_args, **_kwargs):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(chat_candidate, "recover", stall)
+        async with asyncio.timeout(30):
+            response = await approve(case)
+    assert cancelled.is_set()
+    assert response.data.status == "succeeded"
+    assert "显示同步暂未完成" in response.msg
+    assert "Prepared completion display unavailable (TimeoutError)" in caplog.text
+    state = await observe(case)
+    assert_success(case, state)
+    assert state["history"] == []
+
+    # The same transaction owner must roll back a real flushed message
+    # without rolling back the already committed business and audit facts.
+    chat = get_authorization_runtime().chat
+    with monkeypatch.context() as scoped:
+        scoped.setattr(chat_candidate, "recover", fail_projection)
+        with pytest.raises(InjectedCompletionFailure, match="after actual flush"):
+            await chat.recover(tenant=case.tenant, confirmation_id=case.confirmation_id)
     assert projection_hits == [True]
     state = await observe(case)
     assert_success(case, state)
     assert state["history"] == []
 
-    monkeypatch.setattr(chat_candidate, "recover", real_finalize)
+    await chat.recover(tenant=case.tenant, confirmation_id=case.confirmation_id)
+    assert len((await observe(case))["history"]) == 1
     response = await approve(case)
     assert response.data.status == "succeeded"
     assert (await approve(case)).data.status == "succeeded"

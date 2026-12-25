@@ -1,6 +1,7 @@
 """Auth HTTP contracts route through the fixed transaction owners."""
 
 import asyncio
+import gc
 import re
 from unittest.mock import AsyncMock
 
@@ -114,9 +115,39 @@ def confirm_login_audits(accounts, monkeypatch):
         ] == [(0, "tenant", 101, "alice", "1"), (0, "tenant", None, "alice", "2")]
         async with accounts.plain() as db:
             assert list(await db.scalars(select(SysLoginLog))) == []
-        for owner, values in requests:
-            assert owner.factory.engine is accounts.http_engine
-            await original(owner, **values)
+        # Drain cycles from earlier fixtures before the first real admission.
+        # Both writes still run once with the production clock and deadlines.
+        gc.collect()
+        engine = accounts.http_engine.sync_engine
+        stages = []
+
+        def checkout(*_args):
+            stages.append("checkout")
+
+        def before(_conn, _cursor, sql, _params, _context, _many):
+            if "sys_user_field_policy_global_guard" in sql:
+                stages.append("global")
+            elif "sys_user_field_policy_state" in sql:
+                stages.append("tenant")
+            elif sql.startswith("INSERT INTO sys_login_log"):
+                stages.append("insert")
+            else:
+                stages.append("configure" if "set_config" in sql else "other")
+
+        event.listen(engine, "checkout", checkout)
+        event.listen(engine, "before_cursor_execute", before)
+        try:
+            for index, (owner, values) in enumerate(requests, 1):
+                assert owner.factory.engine is accounts.http_engine
+                stages[:] = ["pool"]
+                try:
+                    await original(owner, **values)
+                except BusinessException as exc:
+                    exc.add_note(f"audit={index} stage={stages[-1]} path={stages}")
+                    raise
+        finally:
+            event.remove(engine, "before_cursor_execute", before)
+            event.remove(engine, "checkout", checkout)
 
     monkeypatch.setattr(HttpAuditOwner, "login", capture)
     return confirm
@@ -194,8 +225,7 @@ async def test_auth_http_uses_global_barrier_and_preserves_response(
         assert body["data"] == {"expiresIn": 300, "retryAfter": 60}
 
 
-async def test_login_audit_and_swagger_contract(auth_http, confirm_login_audits):
-    client, accounts = auth_http
+async def _login_then_reject(client):
     response = await client.post(
         "/auth/token", data={"username": "alice", "password": "OldStrong42!"}
     )
@@ -206,54 +236,9 @@ async def test_login_audit_and_swagger_contract(auth_http, confirm_login_audits)
         "/auth/login", json={"userName": "alice", "password": "WrongPassword!"}
     )
     assert denied.status_code == 401
-    await confirm_login_audits()
-    async with accounts.plain() as db:
-        logs = list(
-            await db.scalars(select(SysLoginLog).order_by(SysLoginLog.login_log_id))
-        )
-        assert [(row.audit_scope, row.user_id, row.status) for row in logs] == [
-            ("tenant", 101, "1"),
-            ("tenant", None, "2"),
-        ]
 
 
-async def test_login_audit_reuses_http_pool_after_rejected_password(
-    auth_http, monkeypatch, confirm_login_audits
-):
-    client, accounts = auth_http
-    engine = accounts.http_engine
-    verify = candidate_owner.verify_password
-    reject_seen = False
-    cold_connections = []
-    release = asyncio.Event()
-
-    async def verified(password, encoded):
-        nonlocal reject_seen
-        matched = await verify(password, encoded)
-        reject_seen = not matched
-        return matched
-
-    def unavailable_new_connection(_dialect, _record, _args, _kwargs):
-        if reject_seen:
-            cold_connections.append(True)
-            await_only(release.wait())
-
-    monkeypatch.setattr(candidate_owner, "verify_password", verified)
-    event.listen(engine.sync_engine, "do_connect", unavailable_new_connection)
-    try:
-        response = await client.post(
-            "/auth/token", data={"username": "alice", "password": "OldStrong42!"}
-        )
-        assert response.status_code == 200, response.text
-        denied = await client.post(
-            "/auth/login", json={"userName": "alice", "password": "WrongPassword!"}
-        )
-        assert denied.status_code == 401
-        # Keep the cold-connection fault active through both real audit commits.
-        await confirm_login_audits()
-    finally:
-        event.remove(engine.sync_engine, "do_connect", unavailable_new_connection)
-        release.set()
+async def _assert_login_audits(accounts):
     async with accounts.plain() as db:
         logs = list(
             await db.scalars(select(SysLoginLog).order_by(SysLoginLog.login_log_id))
@@ -262,7 +247,86 @@ async def test_login_audit_reuses_http_pool_after_rejected_password(
         ("tenant", 101, "1"),
         ("tenant", None, "2"),
     ]
+
+
+async def test_login_audit_and_swagger_contract(auth_http, confirm_login_audits):
+    client, accounts = auth_http
+    await _login_then_reject(client)
+    await confirm_login_audits()
+    await _assert_login_audits(accounts)
+
+
+async def test_login_audit_reuses_http_pool_after_rejected_password(
+    auth_http, monkeypatch, confirm_login_audits
+):
+    client, accounts = auth_http
+    engine = accounts.http_engine.sync_engine
+    verify = candidate_owner.verify_password
+    reject_seen = False
+    cold_connections = []
+
+    async def verified(password, encoded):
+        nonlocal reject_seen
+        matched = await verify(password, encoded)
+        reject_seen = not matched
+        return matched
+
+    def forbid_new_connection(_dialect, _record, _args, _kwargs):
+        if reject_seen:
+            cold_connections.append(True)
+            # A new dial is itself the regression. The cold-connection budget
+            # is exercised separately with a real blocked connection.
+            raise AssertionError("New HTTP connection after password rejection")
+
+    monkeypatch.setattr(candidate_owner, "verify_password", verified)
+    event.listen(engine, "do_connect", forbid_new_connection)
+    try:
+        await _login_then_reject(client)
+        assert reject_seen
+        await confirm_login_audits()
+    finally:
+        event.remove(engine, "do_connect", forbid_new_connection)
     assert cold_connections == []
+    assert engine.pool.checkedout() == 0
+    await _assert_login_audits(accounts)
+
+
+async def test_rejected_audit_timeout_preserves_first_commit(
+    auth_http, confirm_login_audits
+):
+    client, accounts = auth_http
+    await _login_then_reject(client)
+
+    visits = 0
+
+    def hold_second(_conn, _cursor, sql, _params, _context, _many):
+        nonlocal visits
+        if "sys_user_field_policy_state" in sql and "FOR SHARE" in sql:
+            visits += 1
+            if visits == 2:
+                # Let the unmodified admission deadline cancel this owner.
+                await_only(asyncio.Event().wait())
+
+    engine = accounts.http_engine
+    event.listen(engine.sync_engine, "after_cursor_execute", hold_second)
+    try:
+        with pytest.raises(BusinessException) as error:
+            async with asyncio.timeout(10):
+                await confirm_login_audits()
+    finally:
+        event.remove(engine.sync_engine, "after_cursor_execute", hold_second)
+
+    assert visits == 2
+    assert error.value.error_code == "AUTHORIZATION_TRANSACTION_TIMEOUT"
+    assert engine.pool.checkedout() == 0
+    async with accounts.plain() as db:
+        logs = list(await db.scalars(select(SysLoginLog)))
+        assert [(row.audit_scope, row.user_id, row.status) for row in logs] == [
+            ("tenant", 101, "1")
+        ]
+    assert any(
+        "audit=2 stage=tenant" in note for note in getattr(error.value, "__notes__", ())
+    )
 
 
 async def test_login_audit_cold_connection_budget_fails_closed(accounts):

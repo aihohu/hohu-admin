@@ -1,4 +1,4 @@
-# HoHu 0.2.0 with CLI 0.1.16. Copy to .hohu/deploy/docker-compose.override.yml.
+# HoHu 0.2.1 with CLI 0.1.16. Copy to .hohu/deploy/docker-compose.override.yml.
 # Use pre-pulled images, external PostgreSQL/Redis and host-controlled installation.
 x-backend-image: &backend-image "${HOHU_BACKEND_REPO:?Backend repository required}@sha256:${HOHU_BACKEND_SHA256:?Backend image hash required}"
 x-runtime: &runtime
@@ -37,7 +37,7 @@ services:
     # Override both fields so even a default deploy fails before migration or seed.
     entrypoint: ["python", "-c"]
     command:
-      - "raise SystemExit('HoHu 0.2.0 requires host-controlled prepare and resume before hohu deploy --no-migrate. See docs/CONTROLLED-INSTALL.md.')"
+      - "raise SystemExit('HoHu 0.2.1 requires host-controlled prepare and resume before hohu deploy --no-migrate. See docs/CONTROLLED-INSTALL.md.')"
   hohu-admin-api:
     <<: *runtime
   hohu-admin-scheduler:

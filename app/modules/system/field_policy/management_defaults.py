@@ -3,10 +3,15 @@
 from app.core.field_policy import Grant
 from app.modules.system.field_policy.department_defaults import role_functions
 from app.modules.system.field_policy.relation_catalog import READ
+from app.modules.system.field_policy.user.field_policy import (
+    PERMISSION_CODES,
+    ROLE_ASSIGNMENT_PERMISSION,
+)
 
 # Each read projection has its own business gate. Never infer related fields for
-# user relationships, exports, AI tools or the policy repair directory.
+# user relationships, exports or the policy repair directory.
 ACTIONS = {
+    "ai.tool.user.create": "system.role",
     "role.list": "system.role",
     "role.create": "system.role",
     "role.update": "system.role",
@@ -107,6 +112,20 @@ def _label_use(action, use, super_role, codes):
 def management_uses(catalog, action, super_role, codes):
     obj = ACTIONS[action]
     contract = catalog.actions[action]
+    if action == "ai.tool.user.create":
+        # Preview also calls this without role admission. Only the enabled
+        # default role supplies labels for the create confirmation.
+        if ROLE_ASSIGNMENT_PERMISSION in codes and (
+            super_role or PERMISSION_CODES["create"] in codes
+        ):
+            for use in contract.uses:
+                if (
+                    use.ref.object_id == obj
+                    and use.access == READ
+                    and use.ref.field_id in {"role_name", "role_code", "status"}
+                ):
+                    yield use
+        return
     # Role writes need explicit buttons even for R_SUPER. The existing owners
     # independently check menu writes, delegation, scope and protected targets.
     explicit = action in {

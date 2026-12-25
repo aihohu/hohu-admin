@@ -1,5 +1,9 @@
 """Re-prove immutable source domains under the recipient's current G/B fence."""
 
+from asyncio import current_task
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 from sqlalchemy import case, select
 
 from app.core.config import settings
@@ -45,6 +49,38 @@ MODELS = {
     "ai.agent": (AiAgent, "agent_id"),
     "ai.message": (AiMessage, "message_id"),
 }
+
+
+_recovery_reads = ContextVar("recovery_reads", default=None)
+
+
+@contextmanager
+def recovery_reads(db, tx, tenant, version):
+    """Share only read contexts within one fenced chat repair, never decisions."""
+    tx.assert_session(db)
+    tx.assert_barrier(tenant.tenant_id)
+    contexts = {}
+    token = _recovery_reads.set((current_task(), db, tx, tenant, version, contexts))
+    try:
+        yield
+    finally:
+        _recovery_reads.reset(token)
+        contexts.clear()
+
+
+def _source_contexts(db, tx, tenant, version):
+    scope = _recovery_reads.get()
+    if scope is not None:
+        task, session, handle, principal, expected, contexts = scope
+        if (
+            task is current_task()
+            and session is db
+            and handle is tx
+            and principal == tenant
+            and expected == version
+        ):
+            return contexts
+    return {}
 
 
 def changed():
@@ -162,7 +198,8 @@ async def _revalidate_sources(db, tx, *, tenant, actor_user_version, receipt):
         or header["build"] != (settings.RELEASE_BUILD_SHA or "development")
     ):
         raise changed()
-    contexts = {}
+    contexts = _source_contexts(db, tx, tenant, actor_user_version)
+    checked_tools = set()
     try:
         for group in receipt["source_domains"]:
             if group.get("kind") in {"file", "artifact"}:
@@ -193,17 +230,18 @@ async def _revalidate_sources(db, tx, *, tenant, actor_user_version, receipt):
                     agents=action.startswith("ai.tool."),
                 )
                 contexts[action] = context
-                if action.startswith("ai.tool."):
-                    tool = ToolRegistry.get().find(action.removeprefix("ai.tool."))
-                    permissions = agent_authorization_service.tool_permissions(
-                        context.actor
-                    )
-                    if (
-                        tool is None
-                        or not set(tool.meta.required_perms) <= permissions
-                        or tool.meta.agent not in context.visible_agent_codes
-                    ):
-                        raise changed()
+            if action.startswith("ai.tool.") and action not in checked_tools:
+                tool = ToolRegistry.get().find(action.removeprefix("ai.tool."))
+                permissions = agent_authorization_service.tool_permissions(
+                    context.actor
+                )
+                if (
+                    tool is None
+                    or not set(tool.meta.required_perms) <= permissions
+                    or tool.meta.agent not in context.visible_agent_codes
+                ):
+                    raise changed()
+                checked_tools.add(action)
             if group.get("kind") == "input":
                 decisions = context.decisions(
                     context.record("ai.message", "input", context.scopes)

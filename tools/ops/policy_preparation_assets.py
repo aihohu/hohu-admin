@@ -7,6 +7,7 @@ from pathlib import Path
 from fastapi import Request
 from fastapi.responses import Response
 
+from app.component_version import VERSION
 from app.core.field_policy.documents import read_json
 
 TYPES = {
@@ -40,7 +41,7 @@ class PreparationAssets:
         if (
             set(manifest) != {"protocol", "version", "sourceCommit", "files"}
             or manifest["protocol"] != "field-management/2"
-            or manifest["version"] != "0.2.0"
+            or manifest["version"] != VERSION
             or not re.fullmatch(r"[0-9a-f]{40}", expected_commit or "")
             or manifest["sourceCommit"] != expected_commit
             or type(manifest["files"]) is not dict

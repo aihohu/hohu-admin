@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.component_version import VERSION
 from app.core.authorization_maintenance import (
     MaintenanceFence,
     StoppedWritersEvidence,
@@ -18,7 +19,7 @@ from app.core.exceptions import BusinessException
 def evidence(**changes):
     values = {
         "deployment_id": "isolated-test",
-        "component_version": "0.2.0",
+        "component_version": VERSION,
         "build_sha": "a" * 40,
         "manifest_digest": "b" * 64,
         "observed_at": datetime.now(UTC),

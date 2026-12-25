@@ -254,6 +254,18 @@ def test_default_switch_previews_matching_uses_and_preserves_bound_objects():
     catalog = production_catalog()
     role = SimpleNamespace(role_id=11, role_code="ORDINARY", status="1")
     head = {"function_field_defaults": False, "department_contact_defaults": True}
+    assign = {"system:user:role-auth"}
+    assert not any(
+        change["action"] == "ai.tool.user.create"
+        for change in role_changes(catalog, 0, role, assign, set(), {}, head)
+    )
+    assert {
+        change["field_id"]
+        for change in role_changes(
+            catalog, 0, role, assign | {"system:user:add"}, set(), {}, head
+        )
+        if change["action"] == "ai.tool.user.create"
+    } == {"role_code", "role_name", "status"}
     codes = {"system:role:list", "system:menu:add"}
     result = role_changes(catalog, 0, role, codes, {"system.menu"}, {}, head)
     assert {item["action"] for item in result} == {"role.list"}

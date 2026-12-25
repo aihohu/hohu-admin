@@ -35,7 +35,11 @@ from app.modules.system.field_policy.department_defaults import (
 )
 from app.modules.system.field_policy.dept.field_policy import CONTACT_MASKS
 from app.modules.system.field_policy.generic_compat import convert_legacy_grants
-from app.modules.system.field_policy.list_admission import FieldRoles, user_export_roles
+from app.modules.system.field_policy.list_admission import (
+    FieldRoles,
+    user_export_roles,
+    user_write_roles,
+)
 from app.modules.system.field_policy.management_defaults import (
     form_actions,
     management_functions,
@@ -371,6 +375,12 @@ async def load_relation_read_context(
     limit(len(roles) <= 1024)
     if action in {"transfer.user-export", "transfer.export-download"}:
         roles = user_export_roles(roles, tenant.tenant_id)
+    elif action == "ai.tool.user.create":
+        roles = user_write_roles(roles, tenant.tenant_id, "user.create")
+        if not roles:
+            raise AuthorizationException(
+                "缺少操作权限", error_code="MISSING_PERMISSION"
+            )
     catalog = relation_catalog()
     permissions = frozenset(collect_user_buttons(actor))
     if action == "user.own-read":

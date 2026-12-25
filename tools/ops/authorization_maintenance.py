@@ -20,6 +20,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.component_version import VERSION
 from app.core.authorization_bootstrap import FreshDatabaseEvidence, issue_bootstrap
 from app.core.authorization_maintenance import (
     StoppedWritersEvidence,
@@ -587,7 +588,7 @@ class PostgresStop:
         ).hexdigest()
         return StoppedWritersEvidence(
             deployment_id=self.manifest.deployment_id,
-            component_version="0.2.0",
+            component_version=VERSION,
             build_sha=self.manifest.build_sha,
             manifest_digest=digest,
             observed_at=now,

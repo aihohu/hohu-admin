@@ -184,19 +184,25 @@ def _build_ai_user_create_schema(
 
     canonical_status = _validate_enable_status(status)
     try:
+        # Keep omitted AI attributes out of the HTTP schema's write footprint.
+        optional = {
+            "nickname": nickname,
+            "user_email": user_email,
+            "user_phone": user_phone,
+        }
+        supplied: dict[str, Any] = {
+            key: value for key, value in optional.items() if value is not None
+        }
+        if primary_dept_id is not None:
+            supplied["dept_ids"] = [
+                UserDeptItem(dept_id=str(primary_dept_id), is_primary=True)
+            ]
         return UserCreate(
             user_name=user_name,
-            nickname=nickname,
-            user_email=user_email,
-            user_phone=user_phone,
             user_gender=user_gender,
             status=canonical_status,
-            dept_ids=(
-                [UserDeptItem(dept_id=str(primary_dept_id), is_primary=True)]
-                if primary_dept_id is not None
-                else []
-            ),
             password=default_password,
+            **supplied,
         )
     except ValidationError:
         # Pydantic 的错误上下文可能含 input；不能把 exc 文本带进 LLM。

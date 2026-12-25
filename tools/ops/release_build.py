@@ -60,8 +60,9 @@ def identity(repository, sha, tag, run_id, target, *, provenance=None):
     return result
 
 
-def environment_identity():
-    env = os.environ
+def environment_identity(env=None):
+    if env is None:
+        env = os.environ
     if env.get("RELEASE_EXCLUSIVE_WRITER_CONFIRMED") != "true":
         raise ValueError(
             "Exclusive writer policy must remain confirmed during recovery"

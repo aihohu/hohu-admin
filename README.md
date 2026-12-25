@@ -40,7 +40,7 @@ This repository contains HoHu's FastAPI backend, including authentication, permi
 
 ## Quick start
 
-Install HoHu 0.2.0 on an empty database. Follow the [controlled installation guide](docs/CONTROLLED-INSTALL.md) to pair Backend and Web with PostgreSQL and Redis. The host controller migrates and seeds the database. Complete tenant setup at the regular console address. No previous release is required.
+Install HoHu 0.2.1 on an empty database. Follow the [controlled installation guide](docs/CONTROLLED-INSTALL.md) to pair Backend and Web with PostgreSQL and Redis. The host controller migrates and seeds the database. Complete tenant setup at the regular console address. No previous release is required.
 
 For development, prepare Git, Python 3.12+, uv, Node.js and pnpm. Web development can use a running backend.
 
@@ -70,7 +70,7 @@ Local development defaults are <http://127.0.0.1:9527> for Web, <http://127.0.0.
 
 ## Deployment
 
-Follow [controlled installation](docs/CONTROLLED-INSTALL.md) for direct startup or Docker Compose. For Compose, run `hohu deploy init` in a dedicated directory, install the [matching override](deploy/controlled/docker-compose.override.yml) and configure pinned images and storage. With HoHu CLI 0.1.16, run `hohu deploy --no-migrate` only after the host completes both `prepare` and `resume`. The default initialization flow is incompatible with 0.2.0.
+Follow [controlled installation](docs/CONTROLLED-INSTALL.md) for direct startup or Docker Compose. For Compose, run `hohu deploy init` in a dedicated directory, install the [matching override](deploy/controlled/docker-compose.override.yml) and configure pinned images and storage. With HoHu CLI 0.1.16, run `hohu deploy --no-migrate` only after the host completes both `prepare` and `resume`. The default initialization flow is incompatible with 0.2.1.
 
 ## Technology and related projects
 

@@ -26,6 +26,91 @@ def current_policy_draft(document):
     return draft
 
 
+async def restrict_initial_creation(client, field):
+    """Save one exception through the ordinary role API, without adding grants."""
+    roles = (await client.get("/system/role/list")).json()["data"]["records"]
+    admin = next(r for r in roles if r["roleCode"] == "R_SUPER")
+    path = "/system/field-policy/roles/{}/objects/system.user".format(admin["roleId"])
+    draft = current_policy_draft((await client.get(path)).json()["data"])
+    policy = draft["listPolicy"]
+    assert policy["mode"] == "restrict_selected"
+    fields = {}
+    if field == "nickname":
+        assert not policy["create"]
+        policy["create"] = ["nickname"]
+        fields["nickname"] = "Restricted"
+    else:
+        assert field == "password"
+        assert policy["sensitive"].pop("create") == ["password"]
+    preview = await client.post(path + "/preview", json=draft)
+    assert preview.status_code == 200
+    assert (await client.post("/system/user/write-form", json={})).json()["data"][
+        "canSubmit"
+    ]
+    saved = await client.post(
+        path + "/revisions",
+        json={
+            **draft,
+            "previewDigest": preview.json()["data"]["previewDigest"],
+            "requestId": str(uuid4()),
+            "reason": f"Restrict initial user creation for {field}",
+        },
+    )
+    assert saved.status_code == 200
+    denied = await client.post(
+        "/system/user/add",
+        json={
+            "userName": "afterrevoke",
+            "password": "New-Account-123!",
+            "status": "1",
+            **fields,
+        },
+    )
+    assert (denied.status_code, denied.json()["errorCode"]) == (
+        403,
+        "FIELD_POLICY_DENIED",
+    )
+    form = (await client.post("/system/user/write-form", json={})).json()["data"]
+    assert form["canSubmit"] == (field != "password")
+    current = (await client.get(path)).json()["data"]["listPolicy"]
+    if field == "password":
+        assert not current["sensitive"].get("create")
+    else:
+        assert current["create"] == [field]
+
+
+async def check_initial_business(writer, directory):
+    """Bind all AI and HTTP session factories to this installation before import."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("AUTHORIZATION_MAINTENANCE_")
+    }
+    env.update(
+        DATABASE_URL=writer.url.render_as_string(hide_password=False),
+        RELEASE_BUILD_SHA=install.ops.settings.RELEASE_BUILD_SHA,
+        FIELD_POLICY_QUALIFICATION_FILE=install.ops.settings.FIELD_POLICY_QUALIFICATION_FILE,
+        LOCAL_FILE_STORAGE_ROOT=str(directory / "business-files"),
+        FILE_STORAGE_BACKEND="local",
+        AI_HITL_MODE="memory",
+    )
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-B",
+        "-m",
+        "tests.release.initial_business",
+        cwd=install.ROOT,
+        env=env,
+        stdin=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        assert await asyncio.wait_for(process.wait(), timeout=300) == 0
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
 async def complete_install(args, monkeypatch):
     qualification = args.control_dir / "test-qualification.json"
     qualification.write_text(
@@ -90,6 +175,14 @@ async def complete_install(args, monkeypatch):
                 except httpx.ConnectError:
                     await asyncio.sleep(0.1)
             assert response.status_code == 200, response.text
+            console = await client.get("/system/role")
+            assert console.status_code == 200
+            assert (
+                console.content
+                == install.PreparationAssets(
+                    args.policy_web_directory, args.policy_web_commit
+                ).read("index.html")[0]
+            )
             client.headers["Authorization"] = (
                 "Bearer " + response.json()["data"]["token"]
             )

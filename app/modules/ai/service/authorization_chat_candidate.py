@@ -48,6 +48,7 @@ from app.modules.ai.service.conversation_delivery import (
 )
 from app.modules.ai.service.conversation_service import conversation_service
 from app.modules.ai.service.delivery_file_parts import normalize_parts, part_keys
+from app.modules.ai.service.delivery_source_revalidation import recovery_reads
 from app.modules.ai.service.delivery_source_roots import (
     extend_source,
     mint_source,
@@ -800,20 +801,21 @@ class ChatCandidate:
                 User.tenant_id == tenant.tenant_id, User.user_id == tenant.actor_user_id
             )
         )
-        return await self.finalize(
-            db,
-            tx,
-            tenant=tenant,
-            actor_user_version=version,
-            conversation_id=reference.conversation_id,
-            source_id=reference.source_user_message_id,
-            trace_id=reference.trace_id,
-            content="",
-            tool_calls=[],
-            agent_code=reference.agent_code,
-            recovery_confirmation_id=confirmation_id,
-            repair_action_id=repair_action_id,
-        )
+        with recovery_reads(db, tx, tenant, version):
+            return await self.finalize(
+                db,
+                tx,
+                tenant=tenant,
+                actor_user_version=version,
+                conversation_id=reference.conversation_id,
+                source_id=reference.source_user_message_id,
+                trace_id=reference.trace_id,
+                content="",
+                tool_calls=[],
+                agent_code=reference.agent_code,
+                recovery_confirmation_id=confirmation_id,
+                repair_action_id=repair_action_id,
+            )
 
     async def recover_orphan(self, db, tx, *, tenant, confirmation_id):
         reference = (

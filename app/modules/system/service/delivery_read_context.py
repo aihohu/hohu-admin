@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 
 from sqlalchemy import and_, case, false, literal, or_, select, true
 
+from app.constants import STATUS_ENABLED, USER_ROLE_CODE
 from app.core.auth import ensure_ai_chat_use
 from app.core.field_policy import Access, Grant, compile_rules, project
 from app.core.field_policy.contracts import denied, limit
@@ -78,6 +79,16 @@ class DeliveryReadContext(RelationReadContext):
     def base(self, obj, table):
         scopes = self.scope_sql(obj, table)
         predicate = or_(false(), *scopes.values())
+        if self.action == "ai.tool.user.create":
+            # Apply the same source boundary on capture and later delivery.
+            if obj == "system.role":
+                predicate = and_(
+                    predicate,
+                    table.c.role_code == USER_ROLE_CODE,
+                    table.c.status == STATUS_ENABLED,
+                )
+            elif obj == "system.dept":
+                predicate = and_(predicate, table.c.status == STATUS_ENABLED)
         if obj != "ai.agent":
             predicate = and_(table.c.tenant_id == self.tenant.tenant_id, predicate)
         if obj in {"system.login_log", "system.operation_log"}:

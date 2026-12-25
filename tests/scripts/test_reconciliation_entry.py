@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app.component_version import VERSION
 from app.core.authorization_maintenance import StoppedWritersEvidence
 from app.core.exceptions import BusinessException
 from scripts import reconcile_ai_legacy as script
@@ -48,7 +49,7 @@ async def test_annotation_cli_uses_actual_stop_controller(tmp_path, monkeypatch)
 async def test_controller_binds_runtime_stop_digest(monkeypatch, expected):
     evidence = StoppedWritersEvidence(
         "unit",
-        "0.2.0",
+        VERSION,
         "a" * 40,
         "c" * 64,
         datetime.now(UTC),

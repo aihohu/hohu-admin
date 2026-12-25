@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.2.1]
+
+### User creation
+
+- Initial administrators can create a user through the console or an authorized AI tool with the same default role and primary department. Omitted optional fields no longer require write access. Submitted fields, selected relationships and AI confirmation still require their own permissions.
+- Revoking access before confirmation prevents the pending change. Repeating a confirmation does not create a second account.
+
+### Independent installation
+
+- Pair Backend 0.2.1 with Web 0.2.1 on an empty database. Follow `docs/CONTROLLED-INSTALL.md` for revision `e020ac100006`. The controller checks the Web build and maintenance evidence against the installed component version.
+- With HoHu CLI 0.1.16, use `deploy/controlled/docker-compose.override.yml`. Complete controlled preparation, policy activation and admission recovery before running `hohu deploy --no-migrate`. Only upgrade sources listed in the product `release.json` are supported.
+
 ## [v0.2.0]
 
 ### Permissions and recovery

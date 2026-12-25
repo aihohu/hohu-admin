@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import delete, insert, select
 
+from app.component_version import VERSION
 from app.core.authorization_maintenance import (
     StoppedWritersEvidence,
     acquire_maintenance_fence,
@@ -69,7 +70,7 @@ async def fence(action):
     async def observe():
         return StoppedWritersEvidence(
             "test",
-            "0.2.0",
+            VERSION,
             "a" * 40,
             "b" * 64,
             datetime.now(UTC),

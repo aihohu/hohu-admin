@@ -31,6 +31,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN useradd -m appuser
 
 COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
+COPY --from=builder /app/pyproject.toml /app/pyproject.toml
 COPY --from=builder --chown=appuser:appuser /app/app /app/app
 COPY --from=builder --chown=appuser:appuser /app/alembic /app/alembic
 COPY --from=builder --chown=appuser:appuser /app/alembic.ini /app/alembic.ini
