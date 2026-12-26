@@ -57,8 +57,12 @@ def manifest(target="0.2.0", origins=(), *, arm=False):
     return doc
 
 
+# A synthetic target for generic upgrade checks, outside the fresh-only releases.
+UPGRADE_TARGET = "0.2.2"
+
+
 def supported():
-    return manifest("0.2.1", ("0.1.6", "0.2.0"), arm=True)
+    return manifest(UPGRADE_TARGET, ("0.1.6", "0.2.0"), arm=True)
 
 
 def upgrades(doc):
@@ -123,20 +127,29 @@ class ProductPolicyTests(unittest.TestCase):
             wrong["evidence"][doc["evidence"].index(proof)]["from_version"] = "0.1.6"
             self.reject(wrong)
 
-    def test_020_install_contract(self):
-        self.reject(manifest("0.2.0", ("0.1.6",)))
-        for node, field, value in (
-            ("upgrade", "database_revision", "rev2"),
-            ("upgrade", "deployment_mode", "online"),
-            ("cli", "tested_versions", ["0.1.16", "0.1.17"]),
-            ("cli", "minimum_version", "0.1.15"),
-        ):
-            doc = manifest()
-            doc[node][field] = value
-            self.reject(doc)
-        doc = manifest()
-        doc["clients"]["app"]["status"] = "unsupported"
-        self.reject(doc)
+    def test_fresh_install_qualifications(self):
+        for target in ("0.2.0", "0.2.1"):
+            doc = manifest(target)
+            self.assertEqual(check.validate_for_delivery(encode(doc)), doc)
+            for source in ("0.1.6", "0.2.0"):
+                with self.subTest(target=target, source=source):
+                    self.reject(manifest(target, (source,)))
+            for node, field, value in (
+                ("upgrade", "database_revision", "rev2"),
+                ("upgrade", "deployment_mode", "online"),
+                ("cli", "tested_versions", ["0.1.16", "0.1.17"]),
+                ("cli", "minimum_version", "0.1.15"),
+                ("cli", "method", "auto"),
+            ):
+                with self.subTest(target=target, field=field):
+                    doc = manifest(target)
+                    doc[node][field] = value
+                    self.reject(doc)
+            for client in ("app", "desktop"):
+                with self.subTest(target=target, client=client):
+                    doc = manifest(target)
+                    doc["clients"][client]["status"] = "unsupported"
+                    self.reject(doc)
 
     def test_source_and_platform_matrix(self):
         doc = supported()
@@ -168,8 +181,8 @@ class ProductPolicyTests(unittest.TestCase):
     def test_source_versions_are_unique_and_strictly_older(self):
         good = manifest("0.2.10", ("0.2.9",))
         self.assertEqual(check.validate(encode(good)), good)
-        for origins in [("0.2.1",), ("0.2.10",), ("0.2.0", "0.2.0")]:
-            self.reject(manifest("0.2.1", origins))
+        for origins in [(UPGRADE_TARGET,), ("0.2.10",), ("0.2.0", "0.2.0")]:
+            self.reject(manifest(UPGRADE_TARGET, origins))
 
     def test_v2_proofs_still_bind_both_components_and_verified_platform(self):
         for field, value in (
@@ -195,8 +208,35 @@ class ProductPolicyTests(unittest.TestCase):
 
 
 class ProductDeliveryTests(unittest.TestCase):
+    def test_021_rejects_unqualified_claims_before_any_external_access(self):
+        extra_cli = manifest("0.2.1")
+        extra_cli["cli"]["tested_versions"].append("0.1.17")
+        for doc in (manifest("0.2.1", ("0.1.6",)), extra_cli):
+            with (
+                self.subTest(policy=doc["upgrade"]["policy"]),
+                tempfile.TemporaryDirectory() as folder,
+            ):
+                work = Path(folder)
+                path = work / "release.json"
+                path.write_bytes(encode(doc))
+                world = World(doc)
+                with self.subTest(entry="online"):
+                    with self.assertRaises(ValueError):
+                        world.verify(world.doc, work)
+                    self.assertFalse(world.calls or world.pulls or world.downloads)
+                with self.subTest(entry="upload"):
+                    api = MemorySource()
+                    with self.assertRaises(ValueError):
+                        upload.upload_manifest(path, api, work)
+                    self.assertEqual((api.verified, api.posts), (0, 0))
+
     def test_fresh_online_verification_never_fetches_an_upgrade_source(self):
-        world = World(manifest())
+        for target in ("0.2.0", "0.2.1"):
+            with self.subTest(target=target):
+                self._check_fresh_sources(target)
+
+    def _check_fresh_sources(self, target):
+        world = World(manifest(target))
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
             path = work / "release.json"
@@ -215,7 +255,7 @@ class ProductDeliveryTests(unittest.TestCase):
                 world.verify(world.doc, work)
 
     def test_upgrade_needs_public_product_not_just_a_component_tag(self):
-        world = World(manifest("0.2.1", ("0.1.6",)))
+        world = World(manifest(UPGRADE_TARGET, ("0.1.6",)))
         repo = check.REPOS["backend"]
         route = (repo, "releases/tags/v0.1.6")
         world.responses[route] = {
@@ -259,7 +299,7 @@ class ProductDeliveryTests(unittest.TestCase):
                 world.verify(world.doc, work)
 
     def test_upgrade_checks_each_original_product_once_without_recursion(self):
-        world = World(manifest("0.2.1", ("0.1.6", "0.2.0")))
+        world = World(manifest(UPGRADE_TARGET, ("0.1.6", "0.2.0")))
         repo = check.REPOS["backend"]
         previous = manifest()
         previous["published_at"] = "2026-11-30T00:00:00Z"
@@ -288,12 +328,17 @@ class ProductDeliveryTests(unittest.TestCase):
         self.assertCountEqual(calls, [(repo, tag) for tag in products])
 
     def test_v2_upload_is_idempotent_and_cannot_overwrite(self):
+        for target in ("0.2.0", "0.2.1"):
+            with self.subTest(target=target):
+                self._check_idempotent_upload(target)
+
+    def _check_idempotent_upload(self, target):
         api = MemorySource()
         api.mode = "lost_ack"
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
             path = work / "release.json"
-            data = encode(manifest())
+            data = encode(manifest(target))
             path.write_bytes(data)
             for _ in range(2):
                 result = upload.upload_manifest(path, api, work)
@@ -307,7 +352,12 @@ class ProductDeliveryTests(unittest.TestCase):
             self.assertEqual(api.posts, 1)
 
     def test_no_downgrade_for_new_releases(self):
-        doc = manifest("0.2.0", ("0.1.6",))
+        for target in ("0.2.0", "0.2.1"):
+            with self.subTest(target=target):
+                self._check_no_downgrade(target)
+
+    def _check_no_downgrade(self, target):
+        doc = manifest(target, ("0.1.6",))
         doc["schema_version"] = 1
         del doc["upgrade"]["policy"]
         del upgrades(doc)[0]["from_version"]

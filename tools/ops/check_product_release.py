@@ -303,19 +303,19 @@ def validate(raw):
                 "Client proof does not cover this product",
             )
             source_url(proof["proof_url"])
-    if value["schema_version"] == 2 and product == "0.2.0":
+    if value["schema_version"] == 2 and product in {"0.2.0", "0.2.1"}:
         require(
             value["upgrade"]["policy"] == "fresh_install_only"
             and value["upgrade"]["database_revision"] == "e020ac100006",
-            "0.2.0 requires an independent install at its qualified revision",
+            f"{product} requires an independent install at its qualified revision",
         )
         require(
             cli["tested_versions"] == ["0.1.16"],
-            "Unqualified CLI for 0.2.0",
+            f"Unqualified CLI for {product}",
         )
         require(
             all(c["status"] == "not_released" for c in value["clients"].values()),
-            "No released clients are qualified for 0.2.0",
+            f"No released clients are qualified for {product}",
         )
     if product == "0.1.6":
         require(
