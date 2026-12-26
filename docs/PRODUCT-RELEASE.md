@@ -26,7 +26,9 @@
 
 v2 只有升级证据能带 `from_version`。例如两个来源和两个支持平台需要四份独立升级报告，各自的 URL 和内容摘要不得重复。在线核验会从每个来源的 Backend 公开正式 Release 读取唯一的 `release.json`，校验原清单、产品版本、早于本次交付的发布时间和所覆盖的平台。历史附件只校验一次，不递归下载整条升级链的报告。
 
-**产品 0.2.0 采用独立安装。** 清单填写 `fresh_install_only`、空来源、数据库目标 `e020ac100006` 和维护模式 `maintenance`。按[受控安装手册](CONTROLLED-INSTALL.md)从空库建立环境。必须保留安装和恢复说明、限制及对应证明。请勿直接在 0.1.6 业务库上执行该流程。CLI 的最低及实测版本均为 0.1.16，使用 `manual_digest_override` 固定镜像。App、Desktop 均为 `not_released`。
+**产品 0.2.0 和 0.2.1 均采用独立安装。** 两个版本的 v2 清单只允许 `fresh_install_only`、空升级来源、数据库迁移目标 `e020ac100006` 和维护模式 `maintenance`。按[受控安装手册](CONTROLLED-INSTALL.md)从空库建立环境。CLI 最低版本和唯一实测版本均为 `0.1.16`，使用 `manual_digest_override` 固定镜像。App 和 Desktop 均为 `not_released`，验证记录为空。即使附有升级报告，也不能将 0.1.6 或 0.2.0 列为 0.2.1 的升级来源。
+
+校验器按完整产品版本核对这些限制。离线校验、在线核验和上传共用同一组规则，越界声明在访问远端前被拒绝。后续版本按各自的交付范围和实测证据核验。
 
 `tests/fixtures/product_release/` 中的数据仅为合成规则测试样本。
 
