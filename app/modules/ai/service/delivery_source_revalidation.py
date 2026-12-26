@@ -1,9 +1,5 @@
 """Re-prove immutable source domains under the recipient's current G/B fence."""
 
-from asyncio import current_task
-from contextlib import contextmanager
-from contextvars import ContextVar
-
 from sqlalchemy import case, select
 
 from app.core.config import settings
@@ -37,7 +33,10 @@ from app.modules.system.service.authorization_read_budget import (
     AuthorizationReadBudget,
     bounded_authorization_reads,
 )
-from app.modules.system.service.delivery_read_context import load_delivery_context
+from app.modules.system.service.delivery_read_context import (
+    delivery_contexts,
+    load_delivery_context,
+)
 
 MODELS = {
     "system.user": (User, "user_id"),
@@ -49,38 +48,6 @@ MODELS = {
     "ai.agent": (AiAgent, "agent_id"),
     "ai.message": (AiMessage, "message_id"),
 }
-
-
-_recovery_reads = ContextVar("recovery_reads", default=None)
-
-
-@contextmanager
-def recovery_reads(db, tx, tenant, version):
-    """Share only read contexts within one fenced chat repair, never decisions."""
-    tx.assert_session(db)
-    tx.assert_barrier(tenant.tenant_id)
-    contexts = {}
-    token = _recovery_reads.set((current_task(), db, tx, tenant, version, contexts))
-    try:
-        yield
-    finally:
-        _recovery_reads.reset(token)
-        contexts.clear()
-
-
-def _source_contexts(db, tx, tenant, version):
-    scope = _recovery_reads.get()
-    if scope is not None:
-        task, session, handle, principal, expected, contexts = scope
-        if (
-            task is current_task()
-            and session is db
-            and handle is tx
-            and principal == tenant
-            and expected == version
-        ):
-            return contexts
-    return {}
 
 
 def changed():
@@ -198,7 +165,7 @@ async def _revalidate_sources(db, tx, *, tenant, actor_user_version, receipt):
         or header["build"] != (settings.RELEASE_BUILD_SHA or "development")
     ):
         raise changed()
-    contexts = _source_contexts(db, tx, tenant, actor_user_version)
+    contexts = delivery_contexts(db, tx, tenant, actor_user_version)
     checked_tools = set()
     try:
         for group in receipt["source_domains"]:

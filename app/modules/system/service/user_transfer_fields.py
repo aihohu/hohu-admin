@@ -36,6 +36,7 @@ from app.modules.system.models.user_field_policy import (
     UserFieldPolicyState,
 )
 from app.modules.system.service import user_export_service as exports
+from app.modules.system.service.delivery_read_context import delivery_contexts
 from app.modules.system.service.generic_field_policy_service import (
     generic_field_policy_service,
 )
@@ -403,14 +404,25 @@ class UserTransferFields:
         _after_plan=False,
         _reprove=False,
     ):
-        context = await self.context(
-            db,
-            tx,
-            tenant=tenant,
-            version=version,
-            exporting=kind == "export",
-            _after_plan=_after_plan,
+        # Reuse preparation only. Each artifact still proves its own original
+        # bytes, current policy stamp, query, related sources and row scope.
+        contexts = (
+            delivery_contexts(db, tx, tenant, version)
+            if _after_plan and _reprove and kind == "export"
+            else {}
         )
+        key = (self, kind)
+        context = contexts.get(key)
+        if context is None:
+            context = await self.context(
+                db,
+                tx,
+                tenant=tenant,
+                version=version,
+                exporting=kind == "export",
+                _after_plan=_after_plan,
+            )
+            contexts[key] = context
         lineage = row.get("field_lineage")
         if lineage is None:
             # Only this explicitly guarded production compatibility path admits

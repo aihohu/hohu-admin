@@ -10,7 +10,10 @@ from app.modules.ai.service.delivery_source_revalidation import changed
 from app.modules.system.field_policy.file_sources import require_file_manifest
 from app.modules.system.models.file import File
 from app.modules.system.models.user_transfer import UserExportTask, UserImportBatch
-from app.modules.system.service.delivery_read_context import load_delivery_context
+from app.modules.system.service.delivery_read_context import (
+    delivery_contexts,
+    load_delivery_context,
+)
 from app.modules.system.service.file_read_service import content_snapshot
 from app.modules.system.service.user_transfer_fields import user_transfer_fields
 
@@ -96,14 +99,18 @@ async def artifact_source(
         _after_plan=True,
         _reprove=True,
     )
-    context = await load_delivery_context(
-        db,
-        tx,
-        tenant=tenant,
-        version=version,
-        action="transfer."
-        + ("export-list" if resource_kind == "export" else "import-list"),
+    action = (
+        "transfer.export-list" if resource_kind == "export" else "transfer.import-list"
     )
+    contexts = (
+        delivery_contexts(db, tx, tenant, version) if resource_kind == "export" else {}
+    )
+    context = contexts.get(action)
+    if context is None:
+        context = await load_delivery_context(
+            db, tx, tenant=tenant, version=version, action=action
+        )
+        contexts[action] = context
     decisions = context.decisions(
         context.record("transfer." + resource_kind, identifier, context.scopes)
     )

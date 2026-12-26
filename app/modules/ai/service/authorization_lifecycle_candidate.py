@@ -51,6 +51,7 @@ from app.modules.system.service.authorization_control_identity import (
     assert_identity,
     read_identity,
 )
+from app.modules.system.service.delivery_read_context import delivery_reads
 from app.modules.system.service.user_ai_fields import user_ai_fields
 
 _EXECUTION_LEASE_TTL = timedelta(seconds=90)
@@ -775,7 +776,8 @@ class LifecycleCandidate:
         )
         validator(action, log, tenant=tenant, conversation=conversation, source=source)
         actor = await load_live_user_authority(db, tenant=tenant)
-        return await project_resume_terminal(db, action, actor, tenant)
+        with delivery_reads(db, tx, tenant, actor_user_version):
+            return await project_resume_terminal(db, action, actor, tenant)
 
     async def gateway_timeout(
         self, db, tx, confirmation_id, *, tenant, actor_user_version, resume_binding

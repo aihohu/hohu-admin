@@ -184,23 +184,34 @@ async def test_login_input_does_not_prove_a_canonical_username_source(http_syste
     assert error.value.error_code == "FIELD_QUERY_DENIED"
 
 
-@pytest.fixture(params=["none", "probe-connection", "writer-dispatch"])
+@pytest.fixture(
+    params=["none", "probe-connection", "probe-first-query", "writer-dispatch"]
+)
 async def audit_observer_startup(request, monkeypatch):
     """Delay setup, without replacing real owner execution or PostgreSQL locks."""
     phase = request.param
-    parent = asyncio.current_task()
     delayed = []
-    engines = []
     original = HttpAuditOwner.operation
 
-    def connect(*_args):
-        if (
-            phase == "probe-connection"
-            and asyncio.current_task() is parent
-            and not delayed
-        ):
+    def listen(target, name, callback):
+        event.listen(target, name, callback)
+        request.addfinalizer(lambda: event.remove(target, name, callback))
+
+    def delay_once(*_args):
+        if not delayed:
             delayed.append(phase)
             await_only(asyncio.sleep(0.6))
+
+    def before_query(_conn, _cursor, statement, *_args):
+        if "pg_blocking_pids" in statement:
+            delay_once()
+
+    async def connect_probe(engine, probe):
+        if phase == "probe-connection":
+            listen(engine.sync_engine, "do_connect", delay_once)
+        connection = await probe.connection()
+        if phase == "probe-first-query":
+            listen(connection.sync_connection, "before_cursor_execute", before_query)
 
     async def operation(owner, **values):
         if phase == "writer-dispatch":
@@ -209,19 +220,9 @@ async def audit_observer_startup(request, monkeypatch):
             await asyncio.sleep(0.6)
         return await original(owner, **values)
 
-    def install(engine):
-        nonlocal parent
-        parent = asyncio.current_task()
-        engines.append(engine)
-        event.listen(engine.sync_engine, "do_connect", connect)
-
     monkeypatch.setattr(HttpAuditOwner, "operation", operation)
-    try:
-        yield install
-        assert delayed == ([] if phase == "none" else [phase])
-    finally:
-        for engine in engines:
-            event.remove(engine.sync_engine, "do_connect", connect)
+    yield connect_probe
+    assert delayed == ([] if phase == "none" else [phase])
 
 
 async def test_audit_append_cannot_enter_between_coverage_and_filtered_page(
@@ -250,7 +251,6 @@ async def test_audit_append_cannot_enter_between_coverage_and_filtered_page(
     pids = {}
     writer_started = asyncio.Event()
     engine = plain.kw["bind"]
-    audit_observer_startup(engine)
 
     def observe(conn, _cursor, _sql, _params, _context, _many):
         name = asyncio.current_task().get_name()
@@ -299,11 +299,18 @@ async def test_audit_append_cannot_enter_between_coverage_and_filtered_page(
 
     reader = writer = None
     probe = plain()
+
+    async def blocking_pids(pid: int):
+        return await probe.scalar(select(func.pg_blocking_pids(pid)))
+
     phase = "probe connection"
     try:
         # Setup must finish before any short-lived owner admission budget starts.
         async with asyncio.timeout(3):
-            await probe.connection()
+            await audit_observer_startup(engine, probe)
+            # Resolve asyncpg's int4[] codec on this connection before timing locks.
+            phase = "probe query preparation"
+            assert await blocking_pids(0) == []
         phase = "reader coverage"
         reader = asyncio.create_task(projected(), name="strict-audit-reader")
         await asyncio.wait_for(covered.wait(), 3)
@@ -331,9 +338,7 @@ async def test_audit_append_cannot_enter_between_coverage_and_filtered_page(
                 if writer.done():
                     await writer  # Surface real owner failures, never retry them.
                     pytest.fail("audit writer finished before blocker observation")
-                blockers = await probe.scalar(
-                    select(func.pg_blocking_pids(pids["strict-audit-writer"]))
-                )
+                blockers = await blocking_pids(pids["strict-audit-writer"])
                 if pids["strict-audit-reader"] in blockers:
                     break
                 await asyncio.sleep(0.01)
