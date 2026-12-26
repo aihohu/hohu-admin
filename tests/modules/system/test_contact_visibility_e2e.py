@@ -261,7 +261,11 @@ async def turn(client, cid, text):
 
 
 def contact_fields(frames):
-    (result,) = [f for f in frames if f.get("type") == "tool_call_result"]
+    results = [f for f in frames if f.get("type") == "tool_call_result"]
+    assert len(results) == 1, [
+        (f.get("type"), f.get("errorCode"), f.get("persistence")) for f in frames
+    ]
+    result = results[0]
     assert result["ok"] and result["ui"]["viewType"] == "detail_card", result
     fields = {
         f["label"].split(".")[-1]: f["value"]

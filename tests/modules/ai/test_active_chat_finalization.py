@@ -1,22 +1,30 @@
 """Active streams retain source evidence across finalization and read retries."""
 
 import asyncio
+from dataclasses import replace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import select, update
 
 from app.core.config import settings
 from app.core.exceptions import BusinessException
+from app.core.tenant import TenantContext
 from app.db import authorization_chat_owner
 from app.db.authorization_chat_owner import ChatOwner
 from app.modules.ai.models.message import AiMessage
 from app.modules.ai.models.prepared_action import AiPreparedAction
+from app.modules.ai.service import delivery_source_revalidation, field_authority_runtime
 from app.modules.ai.service.authorization_context_candidate import (
     ai_context_candidate,
 )
 from app.modules.ai.service.result_projection_service import result_projection_service
 from app.modules.system.models.dept import Dept
 from app.modules.system.models.user_field_policy import UserFieldPolicyState as State
+from app.modules.system.service.delivery_read_context import (
+    delivery_contexts,
+    delivery_reads,
+)
 from tests.modules.ai.test_authorization_chat_lifecycle import (
     execution_case as execution_case,
 )
@@ -263,6 +271,52 @@ async def test_check_run_survives_committed_tool_log_insert(active_turn, monkeyp
     monkeypatch.setattr(ai_context_candidate, "discover", discover)
     assert await owner.check_run(**request) == frozen
     assert any(value != observations[-1] for value in observations)
+
+
+async def test_delivery_contexts_are_local_to_one_fenced_task():
+    tenant = TenantContext(0, "default", 1, 1, "access_token")
+    db, tx = object(), Mock(spec=["assert_session", "assert_barrier"])
+
+    async def inherited():
+        return delivery_contexts(db, tx, tenant, 1)
+
+    with pytest.raises(asyncio.CancelledError), delivery_reads(db, tx, tenant, 1):
+        local = delivery_contexts(db, tx, tenant, 1)
+        local["action"] = object()
+        assert delivery_contexts(db, tx, tenant, 1) is local
+        assert not delivery_contexts(object(), tx, tenant, 1)
+        assert not delivery_contexts(db, Mock(), tenant, 1)
+        assert not delivery_contexts(db, tx, replace(tenant, actor_user_id=2), 1)
+        assert not delivery_contexts(db, tx, replace(tenant, tenant_id=2), 1)
+        assert not delivery_contexts(db, tx, tenant, 2)
+        assert not await asyncio.create_task(inherited())
+        assert not delivery_contexts(db, tx, tenant, True)
+        raise asyncio.CancelledError
+    assert not local and not delivery_contexts(db, tx, tenant, 1)
+
+
+async def test_delivery_rechecks_each_receipt_but_loads_each_action_once(
+    active_turn, monkeypatch
+):
+    owner, _, request, frozen = active_turn
+    load = AsyncMock(wraps=delivery_source_revalidation.load_delivery_context)
+    verify = AsyncMock(wraps=field_authority_runtime.revalidate_sources)
+    monkeypatch.setattr(delivery_source_revalidation, "load_delivery_context", load)
+    monkeypatch.setattr(field_authority_runtime, "revalidate_sources", verify)
+
+    # The stream and the model must each enter a fresh, fully authorized scope.
+    for _ in range(2):
+        load.reset_mock()
+        verify.reset_mock()
+        checked = await owner.delivery_check(**request, extra_receipts=(frozen,))
+        assert checked["authority"] == frozen
+        assert [call.kwargs["receipt"] for call in verify.await_args_list] == [
+            frozen,
+            frozen,
+        ]
+        assert [call.kwargs["action"] for call in load.await_args_list] == [
+            "delivery.message-read"
+        ]
 
 
 async def test_delivery_replans_after_readonly_result_proof_commits(

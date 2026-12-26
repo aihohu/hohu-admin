@@ -1,5 +1,8 @@
 """One manifest and per-role scopes for tenant delivery copies."""
 
+from asyncio import current_task
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from sqlalchemy import and_, case, false, literal, or_, select, true
@@ -25,6 +28,41 @@ from app.modules.system.service.relation_read_context import (
     load_relation_read_context,
 )
 from app.modules.system.service.user_field_context import load_current_user
+
+_delivery_reads = ContextVar("delivery_reads", default=None)
+
+
+@contextmanager
+def delivery_reads(db, tx, tenant, version):
+    """Share read contexts within a single fenced delivery, never decisions."""
+    tx.assert_session(db)
+    tx.assert_barrier(tenant.tenant_id)
+    contexts = {}
+    token = _delivery_reads.set((current_task(), db, tx, tenant, version, contexts))
+    try:
+        yield
+    finally:
+        _delivery_reads.reset(token)
+        contexts.clear()
+
+
+def delivery_contexts(db, tx, tenant, version):
+    scope = _delivery_reads.get()
+    if scope is not None:
+        task, session, handle, principal, expected, contexts = scope
+        if (
+            task is current_task()
+            and session is db
+            and handle is tx
+            and principal == tenant
+            and type(expected) is int
+            and type(version) is int
+            and expected == version
+        ):
+            tx.assert_session(db)
+            tx.assert_barrier(tenant.tenant_id)
+            return contexts
+    return {}
 
 
 @dataclass

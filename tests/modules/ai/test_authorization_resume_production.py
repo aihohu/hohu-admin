@@ -1,5 +1,7 @@
 """JWT resume reaches fixed recovery for real DB and FILE completions."""
 
+import asyncio
+import json
 from dataclasses import replace
 from unittest.mock import AsyncMock
 
@@ -17,12 +19,15 @@ from app.modules.ai.agents.gateway import atomic_execution, executor
 from app.modules.ai.agents.hitl.events import ConfirmationRequiredEvent
 from app.modules.ai.api import confirm, resume
 from app.modules.ai.schemas.confirm import ConfirmRequest
+from app.modules.ai.service import delivery_external_sources
+from app.modules.ai.service.authorization_lifecycle_candidate import lifecycle_candidate
 from app.modules.auth import service
 from app.modules.system.models.user import User
 from app.modules.system.models.user_transfer import UserExportTask
 from app.modules.system.service.authorization_ai_tool_adapter import (
     system_ai_tool_adapter,
 )
+from app.modules.system.service.user_transfer_fields import user_transfer_fields
 from tests.fixture_session import FixtureSessionLocal
 from tests.modules.ai.test_atomic_prepared_completion import (
     approve,
@@ -35,7 +40,7 @@ from tests.modules.ai.test_atomic_prepared_completion import (
 from tests.modules.ai.test_preview_atomic_completion import preview_case as preview_case
 
 
-async def resume_http(case, monkeypatch):
+async def resume_http(case, monkeypatch, *, timed_out=False):
     monkeypatch.setattr(resume.settings, "AI_SSE_RESUME_ENABLED", True)
     monkeypatch.setattr(service, "_is_blacklisted", AsyncMock(return_value=False))
     monkeypatch.setattr(
@@ -74,10 +79,24 @@ async def resume_http(case, monkeypatch):
                 headers={"Authorization": f"Bearer {token}"},
             )
         assert response.status_code == 200
-        assert '"type": "tool_call_result"' in response.text
-        assert '"ok": true' in response.text
         assert locks and "sys_user_field_policy_global_guard" in locks[0]
         assert set(atomic_execution._QUARANTINED_SESSIONS) == previous
+        events = [
+            json.loads(line[6:])
+            for line in response.text.splitlines()
+            if line.startswith("data: {")
+        ]
+        assert events[-1]["type"] == "done"
+        results = [e for e in events if e["type"] == "tool_call_result"]
+        if timed_out:
+            assert not results and "/ai/download/" not in response.text
+            assert events[-2]["type"] == "ai_error"
+            assert events[-2]["errorCode"] == "AI_EXECUTION_OUTCOME_UNKNOWN"
+            assert events[-1]["persistence"] == "not_applicable"
+            assert events[-1]["projection"] == "unchanged"
+            return None
+        assert len(results) == 1 and results[0]["ok"] is True
+        return results[0]
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", capture)
 
@@ -125,12 +144,55 @@ async def test_jwt_resume_observes_file_completion_once(preview_case, monkeypatc
         )
         assert result.ok and len(confirmations) == len(exports) == len(calls) == 1
         projection = resume.result_projection_service
-        issue = AsyncMock(wraps=projection.issue_download_token)
+        completed = replace(case, confirmation_id=confirmations[0])
+        stalled = asyncio.Event()
+
+        async def stall(*_args, **_kwargs):
+            stalled.set()
+            await asyncio.Event().wait()
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(lifecycle_candidate, "resume_read", stall)
+            await resume_http(completed, scoped, timed_out=True)
+        assert stalled.is_set() and len(calls) == 1
+
+        # The next request must still prove the result, resource and download.
+        signed = []
+        original_issue = projection.issue_download_token
+
+        async def issue(*args, **kwargs):
+            token = await original_issue(*args, **kwargs)
+            signed.append((kwargs["resource_id"], token))
+            return token
+
+        read = AsyncMock(wraps=lifecycle_candidate.resume_read)
+        download = AsyncMock(wraps=user_transfer_fields.download)
+        transfer = AsyncMock(wraps=user_transfer_fields.context)
+        listing = AsyncMock(wraps=delivery_external_sources.load_delivery_context)
         monkeypatch.setattr(projection, "issue_download_token", issue)
-        await resume_http(replace(case, confirmation_id=confirmations[0]), monkeypatch)
-        assert [call.kwargs["resource_id"] for call in issue.await_args_list] == [
-            str(exports[0])
-        ]
+        monkeypatch.setattr(lifecycle_candidate, "resume_read", read)
+        monkeypatch.setattr(user_transfer_fields, "download", download)
+        monkeypatch.setattr(user_transfer_fields, "context", transfer)
+        monkeypatch.setattr(delivery_external_sources, "load_delivery_context", listing)
+        result = await resume_http(completed, monkeypatch)
+        export_id = str(exports[0])
+        assert str(result["result"]["exportId"]) == export_id
+        assert len(signed) == 1
+        resource, token = signed[0]
+        assert resource == export_id and bool(token)
+        expected_url = f"/ai/download/user-export/{resource}?token={token}"
+        uses_current_token = expected_url in json.dumps(result["ui"])
+        assert uses_current_token
+        read.assert_awaited_once()
+        tx = read.await_args.args[1]
+
+        def in_projection(mock):
+            return [c for c in mock.await_args_list if c.args[1] is tx]
+
+        checks = in_projection(download)
+        assert len(checks) == 3
+        assert all(c.kwargs["identifier"] == export_id for c in checks)
+        assert len(in_projection(transfer)) == len(in_projection(listing)) == 1
         assert len(calls) == 1
     finally:
         async with FixtureSessionLocal() as db, db.begin():

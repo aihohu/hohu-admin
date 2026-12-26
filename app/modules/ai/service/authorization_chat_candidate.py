@@ -48,7 +48,6 @@ from app.modules.ai.service.conversation_delivery import (
 )
 from app.modules.ai.service.conversation_service import conversation_service
 from app.modules.ai.service.delivery_file_parts import normalize_parts, part_keys
-from app.modules.ai.service.delivery_source_revalidation import recovery_reads
 from app.modules.ai.service.delivery_source_roots import (
     extend_source,
     mint_source,
@@ -80,7 +79,10 @@ from app.modules.system.service.authorization_control_identity import (
     assert_identity,
     read_identity,
 )
-from app.modules.system.service.delivery_read_context import load_delivery_context
+from app.modules.system.service.delivery_read_context import (
+    delivery_reads,
+    load_delivery_context,
+)
 from app.utils.pagination import build_filters
 
 
@@ -295,40 +297,42 @@ class ChatCandidate:
             or not source.is_active
         ):
             raise _order_error()
-        proof = await renew_source(
-            db, tx, tenant=tenant, version=actor_user_version, source=source
-        )
-        await require_message_read(
-            db,
-            tx,
-            tenant=tenant,
-            version=actor_user_version,
-            identifier=source_id,
-            names=("content", "parts") if source.parts else ("content",),
-        )
-        _, logs = await self._facts(
-            db, tenant, conversation_id, source_id=source_id, trace_id=trace_id
-        )
-        for log in logs.values():
-            if log.status == "success":
-                result_proof = await ai_field_authority.renew(
+        # Model input and SSE delivery each obtain their own locked snapshot.
+        with delivery_reads(db, tx, tenant, actor_user_version):
+            proof = await renew_source(
+                db, tx, tenant=tenant, version=actor_user_version, source=source
+            )
+            await require_message_read(
+                db,
+                tx,
+                tenant=tenant,
+                version=actor_user_version,
+                identifier=source_id,
+                names=("content", "parts") if source.parts else ("content",),
+            )
+            _, logs = await self._facts(
+                db, tenant, conversation_id, source_id=source_id, trace_id=trace_id
+            )
+            for log in logs.values():
+                if log.status == "success":
+                    result_proof = await ai_field_authority.renew(
+                        db,
+                        tx,
+                        tenant=tenant,
+                        actor_user_version=actor_user_version,
+                        frozen=log.result_field_authority,
+                    )
+                    proof = extend_source(proof, *result_proof["source_domains"])
+            for receipt in extra_receipts:
+                current = await ai_field_authority.renew(
                     db,
                     tx,
                     tenant=tenant,
                     actor_user_version=actor_user_version,
-                    frozen=log.result_field_authority,
+                    frozen=receipt,
                 )
-                proof = extend_source(proof, *result_proof["source_domains"])
-        for receipt in extra_receipts:
-            current = await ai_field_authority.renew(
-                db,
-                tx,
-                tenant=tenant,
-                actor_user_version=actor_user_version,
-                frozen=receipt,
-            )
-            proof = extend_source(proof, *current["source_domains"])
-        return proof
+                proof = extend_source(proof, *current["source_domains"])
+            return proof
 
     async def list_conversations(self, db, tx, *, tenant, actor_user_version, query):
         identity = await read_identity(
@@ -801,7 +805,7 @@ class ChatCandidate:
                 User.tenant_id == tenant.tenant_id, User.user_id == tenant.actor_user_id
             )
         )
-        with recovery_reads(db, tx, tenant, version):
+        with delivery_reads(db, tx, tenant, version):
             return await self.finalize(
                 db,
                 tx,
